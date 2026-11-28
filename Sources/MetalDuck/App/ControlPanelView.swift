@@ -2,12 +2,16 @@ import AppKit
 import Foundation
 
 enum CaptureModeChoice: Int, CaseIterable {
+    /// The system's window, app and display picker.
+    case picked
     case automatic
     case display
     case window
 
     var title: String {
         switch self {
+        case .picked:
+            return "Choose"
         case .automatic:
             return "Automatic"
         case .display:
@@ -19,6 +23,8 @@ enum CaptureModeChoice: Int, CaseIterable {
 
     var shortTitle: String {
         switch self {
+        case .picked:
+            return "Choose"
         case .automatic:
             return "Auto"
         case .display:
@@ -34,6 +40,7 @@ protocol ControlPanelViewDelegate: AnyObject {
     func controlPanelDidPressStart(_ panel: ControlPanelView)
     func controlPanelDidPressStop(_ panel: ControlPanelView)
     func controlPanelDidRequestRefreshSources(_ panel: ControlPanelView)
+    func controlPanelDidRequestChooseSource(_ panel: ControlPanelView)
 
     func controlPanel(_ panel: ControlPanelView, didSelectCaptureMode mode: CaptureModeChoice)
     func controlPanel(_ panel: ControlPanelView, didSelectCaptureSourceAt index: Int)
@@ -43,8 +50,11 @@ protocol ControlPanelViewDelegate: AnyObject {
     func controlPanel(_ panel: ControlPanelView, didChangeQueueDepth depth: Int)
 
     func controlPanel(_ panel: ControlPanelView, didChangeUpscalingAlgorithm algorithm: UpscalingAlgorithm)
-    func controlPanel(_ panel: ControlPanelView, didChangeOutputScale scale: Float)
-    func controlPanel(_ panel: ControlPanelView, didToggleMatchOutputResolution enabled: Bool)
+    func controlPanel(_ panel: ControlPanelView, didChangeResolutionMode mode: ResolutionMode)
+    func controlPanel(_ panel: ControlPanelView, didChangeInputResolution size: PixelSize)
+    func controlPanel(_ panel: ControlPanelView, didChangeOutputResolution size: PixelSize)
+    func controlPanel(_ panel: ControlPanelView, didChangeAspectMode mode: AspectMode)
+    func controlPanel(_ panel: ControlPanelView, didChangeOutputPlacement placement: OutputPlacement)
     func controlPanel(_ panel: ControlPanelView, didChangeSamplingMode mode: SamplingMode)
     func controlPanel(_ panel: ControlPanelView, didChangeSharpness value: Float)
 
@@ -108,6 +118,8 @@ final class ControlPanelView: NSView {
     private let sourceTitleLabel = GlassLabel.make("Window", font: GlassFont.body)
     private let sourceIcon = GlassSymbol.view("macwindow", size: 13)
     private let autoSourceLabel = GlassLabel.make("Frontmost window, picked automatically", font: GlassFont.body, color: .secondaryLabelColor)
+    private let pickedSourceLabel = GlassLabel.make("No source chosen", font: GlassFont.body, color: .secondaryLabelColor)
+    private let chooseSourceButton = GlassActionButton(title: "Choose…", symbol: "macwindow.badge.plus", style: .neutral, height: 32)
     private let sourcePicker = NSStackView()
     private let captureCursorSwitch = GlassSwitch()
     private let captureFPSSlider = NSSlider(value: 30, minValue: 15, maxValue: 120, target: nil, action: nil)
@@ -117,9 +129,11 @@ final class ControlPanelView: NSView {
 
     // Scaling
     private let upscalerDropdown = CompactDropdown()
-    private let outputScaleSlider = NSSlider(value: 1.5, minValue: 0.75, maxValue: 3.0, target: nil, action: nil)
-    private let outputScaleValueLabel = NSTextField(labelWithString: "1.50×")
-    private let matchOutputResolutionSwitch = GlassSwitch()
+    private let resolutionModeControl = GlassSegmented.make(["Auto", "Native", "Manual"])
+    private let inputResolutionField = ResolutionField(size: PixelSize(width: 1280, height: 720), accessibilityName: "Input")
+    private let outputResolutionField = ResolutionField(size: PixelSize(width: 2560, height: 1440), accessibilityName: "Output")
+    private let aspectControl = GlassSegmented.make(AspectMode.allCases.map(\.rawValue))
+    private let placementControl = GlassSegmented.make(["Source", "Centred", "Fill"])
     private let samplingControl = GlassSegmented.make(SamplingMode.allCases.map(\.rawValue))
     private let sharpnessSlider = NSSlider(value: 0.0, minValue: 0.0, maxValue: 1.0, target: nil, action: nil)
     private let sharpnessValueLabel = NSTextField(labelWithString: "0.00")
@@ -128,7 +142,7 @@ final class ControlPanelView: NSView {
     private let dynamicResolutionSwitch = GlassSwitch()
     private let dynamicMinSlider = NSSlider(value: 0.75, minValue: 0.5, maxValue: 1.0, target: nil, action: nil)
     private let dynamicMinValueLabel = NSTextField(labelWithString: "0.75")
-    private let dynamicMaxSlider = NSSlider(value: 1.0, minValue: 0.6, maxValue: 1.25, target: nil, action: nil)
+    private let dynamicMaxSlider = NSSlider(value: 1.0, minValue: 0.6, maxValue: 1.0, target: nil, action: nil)
     private let dynamicMaxValueLabel = NSTextField(labelWithString: "1.00")
 
     // Frame generation: segment 0 is "Off", the rest map onto FrameGenerationMode.
@@ -198,9 +212,11 @@ final class ControlPanelView: NSView {
             GlassMotion.crossfade(profileTitleLabel, to: profileName, duration: 0.3)
         }
         upscalerDropdown.selectItem(withTitle: settings.upscalingAlgorithm.rawValue)
-        outputScaleSlider.floatValue = settings.outputScale
-        GlassMotion.crossfade(outputScaleValueLabel, to: String(format: "%.2f×", settings.outputScale))
-        matchOutputResolutionSwitch.isOn = settings.matchOutputResolution
+        resolutionModeControl.selectedSegment = ResolutionMode.allCases.firstIndex(of: settings.resolutionMode) ?? 0
+        inputResolutionField.size = settings.inputResolution
+        outputResolutionField.size = settings.outputResolution
+        aspectControl.selectedSegment = AspectMode.allCases.firstIndex(of: settings.aspectMode) ?? 0
+        placementControl.selectedSegment = OutputPlacement.allCases.firstIndex(of: settings.outputPlacement) ?? 0
         samplingControl.selectedSegment = SamplingMode.allCases.firstIndex(of: settings.samplingMode) ?? 0
         sharpnessSlider.floatValue = settings.sharpness
         GlassMotion.crossfade(sharpnessValueLabel, to: String(format: "%.2f", settings.sharpness))
@@ -306,6 +322,16 @@ final class ControlPanelView: NSView {
     func setCaptureMode(_ mode: CaptureModeChoice) {
         captureModeControl.selectedSegment = mode.rawValue
         updateSourceRow(for: mode, animated: false)
+    }
+
+    /// The source chosen in the system picker, or nil when nothing is chosen yet.
+    func setPickedSource(_ title: String?) {
+        pickedSourceLabel.stringValue = title ?? "No source chosen"
+        pickedSourceLabel.textColor = title == nil ? .secondaryLabelColor : .labelColor
+        pickedSourceLabel.toolTip = title
+        chooseSourceButton.toolTip = title == nil
+            ? "Choose a window, an app or a display"
+            : "Choose a different window, app or display"
     }
 
     func setCaptureSourceTitles(_ titles: [String], selectedIndex: Int?) {
@@ -426,6 +452,10 @@ final class ControlPanelView: NSView {
             guard let self, !self.isApplyingValues else { return }
             self.delegate?.controlPanel(self, didSelectCaptureSourceAt: index)
         }
+        chooseSourceButton.setAccessibilityLabel("Choose a window, an app or a display")
+        chooseSourceButton.toolTip = "Choose a window, an app or a display"
+        chooseSourceButton.target = self
+        chooseSourceButton.action = #selector(handleChooseSource)
         refreshSourcesButton.toolTip = "Refresh windows and displays"
         refreshSourcesButton.setAccessibilityLabel("Refresh windows and displays")
         refreshSourcesButton.target = self
@@ -447,8 +477,24 @@ final class ControlPanelView: NSView {
 
         artifactGuardControl.target = self
         artifactGuardControl.action = #selector(handleArtifactGuardChanged)
+        resolutionModeControl.target = self
+        resolutionModeControl.action = #selector(handleResolutionModeChanged)
+        aspectControl.target = self
+        aspectControl.action = #selector(handleAspectModeChanged)
+        placementControl.target = self
+        placementControl.action = #selector(handlePlacementChanged)
+        inputResolutionField.onCommit = { [weak self] size in
+            guard let self, !self.isApplyingValues else { return }
+            self.refreshSummary()
+            self.delegate?.controlPanel(self, didChangeInputResolution: size)
+        }
+        outputResolutionField.onCommit = { [weak self] size in
+            guard let self, !self.isApplyingValues else { return }
+            self.refreshSummary()
+            self.delegate?.controlPanel(self, didChangeOutputResolution: size)
+        }
 
-        for control in [frameGenerationControl, artifactGuardControl, samplingControl, upscalerDropdown] as [NSView] {
+        for control in [frameGenerationControl, artifactGuardControl, samplingControl, upscalerDropdown, resolutionModeControl, aspectControl, placementControl] as [NSView] {
             control.widthAnchor.constraint(equalToConstant: GlassMetrics.controlWidth).isActive = true
         }
 
@@ -459,7 +505,6 @@ final class ControlPanelView: NSView {
 
         let switches: [(GlassSwitch, Selector)] = [
             (captureCursorSwitch, #selector(handleCursorCaptureChanged)),
-            (matchOutputResolutionSwitch, #selector(handleMatchOutputResolutionChanged)),
             (dynamicResolutionSwitch, #selector(handleDynamicResolutionChanged)),
             (hudSwitch, #selector(handleHUDSwitch))
         ]
@@ -472,7 +517,6 @@ final class ControlPanelView: NSView {
         let sliders: [(NSSlider, Selector)] = [
             (captureFPSSlider, #selector(handleCaptureFPSChanged)),
             (queueDepthSlider, #selector(handleQueueDepthChanged)),
-            (outputScaleSlider, #selector(handleOutputScaleChanged)),
             (sharpnessSlider, #selector(handleSharpnessChanged)),
             (dynamicMinSlider, #selector(handleDynamicMinChanged)),
             (dynamicMaxSlider, #selector(handleDynamicMaxChanged))
@@ -486,7 +530,7 @@ final class ControlPanelView: NSView {
 
     private func applySliderAccent() {
         let color = GlassAccent.color
-        for slider in [captureFPSSlider, queueDepthSlider, outputScaleSlider, sharpnessSlider, dynamicMinSlider, dynamicMaxSlider] {
+        for slider in [captureFPSSlider, queueDepthSlider, sharpnessSlider, dynamicMinSlider, dynamicMaxSlider] {
             slider.trackFillColor = color
         }
     }
@@ -886,7 +930,7 @@ final class ControlPanelView: NSView {
 
         let modeIcon = GlassSymbol.view("rectangle.on.rectangle", size: 13)
         let modeTitle = GlassLabel.make("Mode", font: GlassFont.body)
-        modeTitle.toolTip = "Capture a window, a whole display, or let MetalDuck pick."
+        modeTitle.toolTip = "Choose opens the macOS picker. Auto, Display and Window are the older lists."
         group.addRow(makeWideRow(icon: modeIcon, title: modeTitle, control: captureModeControl))
         group.addRow(makeWideRow(icon: sourceIcon, title: sourceTitleLabel, control: sourcePicker))
         configureSourcePicker()
@@ -924,23 +968,29 @@ final class ControlPanelView: NSView {
         autoSourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         autoSourceLabel.setContentHuggingPriority(.init(1), for: .horizontal)
         captureSourceDropdown.setContentHuggingPriority(.init(1), for: .horizontal)
+        pickedSourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pickedSourceLabel.setContentHuggingPriority(.init(1), for: .horizontal)
+        chooseSourceButton.setContentHuggingPriority(.required, for: .horizontal)
+        chooseSourceButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         sourcePicker.orientation = .horizontal
         sourcePicker.distribution = .fill
         sourcePicker.alignment = .centerY
         sourcePicker.spacing = 6
         sourcePicker.detachesHiddenViews = true
-        for view in [captureSourceDropdown, refreshSourcesButton, autoSourceLabel] as [NSView] {
+        for view in [pickedSourceLabel, chooseSourceButton, captureSourceDropdown, refreshSourcesButton, autoSourceLabel] as [NSView] {
             sourcePicker.addArrangedSubview(view)
         }
-        updateSourceRow(for: .automatic, animated: false)
+        updateSourceRow(for: .picked, animated: false)
     }
 
     private func updateSourceRow(for mode: CaptureModeChoice, animated: Bool) {
-        let isAuto = mode == .automatic
         let title: String
         let symbol: String
         switch mode {
+        case .picked:
+            title = "Source"
+            symbol = "macwindow.on.rectangle"
         case .automatic:
             title = "Source"
             symbol = "sparkle.magnifyingglass"
@@ -960,8 +1010,17 @@ final class ControlPanelView: NSView {
             }
         }
 
-        let show: [NSView] = isAuto ? [autoSourceLabel] : [captureSourceDropdown, refreshSourcesButton]
-        let hide: [NSView] = isAuto ? [captureSourceDropdown, refreshSourcesButton] : [autoSourceLabel]
+        let show: [NSView]
+        switch mode {
+        case .picked:
+            show = [pickedSourceLabel, chooseSourceButton]
+        case .automatic:
+            show = [autoSourceLabel]
+        case .display, .window:
+            show = [captureSourceDropdown, refreshSourcesButton]
+        }
+        let all: [NSView] = [pickedSourceLabel, chooseSourceButton, captureSourceDropdown, refreshSourcesButton, autoSourceLabel]
+        let hide = all.filter { view in !show.contains { $0 === view } }
         hide.forEach { $0.isHidden = true }
         for view in show {
             view.isHidden = false
@@ -986,8 +1045,11 @@ final class ControlPanelView: NSView {
     private func makeScalingGroup() -> NSView {
         let group = SettingsGroup(title: "Scaling", symbol: "arrow.up.left.and.arrow.down.right")
         group.addRow(SettingRow.control("Upscaler", symbol: "wand.and.stars", help: "MetalFX Spatial is sharper; Native Linear is cheaper.", control: upscalerDropdown))
-        group.addRow(SettingRow.control("Fit to output", symbol: "display", help: "Scale the source to fill the output window, then apply the factor.", control: matchOutputResolutionSwitch))
-        group.addRow(SettingRow.slider("Scale factor", symbol: "plus.magnifyingglass", slider: outputScaleSlider, value: outputScaleValueLabel))
+        group.addRow(SettingRow.control("Resolution", symbol: "aspectratio", help: "Auto captures up to about 1920×1080 worth of pixels and scales the picture up to the overlay: cheapest, and softer than the source on a large window. Native captures the source at its own size and scales nothing, so only frame generation runs: sharpest, and the most GPU work. Manual uses the two sizes below.", control: resolutionModeControl))
+        group.addRow(SettingRow.control("Input", symbol: "arrow.down.right.and.arrow.up.left", help: "The size the source is captured and processed at, in pixels. The source keeps its shape and fits inside this size. It is never captured larger than it is. Lower is faster.", control: inputResolutionField))
+        group.addRow(SettingRow.control("Output", symbol: "arrow.up.left.and.arrow.down.right", help: "The size the picture is scaled to, in pixels. It is held to the overlay's own size, since pixels past that are thrown away.", control: outputResolutionField))
+        group.addRow(SettingRow.control("Placement", symbol: "rectangle.inset.filled", help: "Over source keeps the picture exactly on the source window. Centred shows it at the output size in the middle of the screen, and Fill display covers the screen: use these to show a small window large. The picture never takes clicks, so away from the source a click goes to whatever is under the pointer, not to where the picture shows it. That suits video and games that capture the mouse.", control: placementControl))
+        group.addRow(SettingRow.control("Aspect", symbol: "rectangle.dashed", help: "When the output's shape differs from the source's: Fit shows everything with bars, Fill crops, Stretch distorts.", control: aspectControl))
         group.addRow(SettingRow.control("Sampling", symbol: "square.grid.3x3", help: "Filter used for native resampling.", control: samplingControl))
         group.addRow(SettingRow.slider("Sharpness", symbol: "circle.lefthalf.filled", help: "Post-process sharpening strength.", slider: sharpnessSlider, value: sharpnessValueLabel))
         return group
@@ -995,7 +1057,7 @@ final class ControlPanelView: NSView {
 
     private func makeDynamicResolutionGroup() -> NSView {
         let group = SettingsGroup(title: "Dynamic Resolution", symbol: "aspectratio")
-        group.addRow(SettingRow.control("Enabled", symbol: "bolt.badge.automatic", help: "Lower the render scale when output falls behind the target.", control: dynamicResolutionSwitch))
+        group.addRow(SettingRow.control("Enabled", symbol: "bolt.badge.automatic", help: "Capture fewer pixels while the GPU is short of time, and more again when it has room. Minimum and Maximum are shares of the usual capture size per side. Works with Auto resolution only.", control: dynamicResolutionSwitch))
         group.addRow(SettingRow.slider("Minimum", symbol: "arrow.down.right.and.arrow.up.left", slider: dynamicMinSlider, value: dynamicMinValueLabel))
         group.addRow(SettingRow.slider("Maximum", symbol: "arrow.up.left.and.arrow.down.right", slider: dynamicMaxSlider, value: dynamicMaxValueLabel))
         return group
@@ -1082,12 +1144,28 @@ final class ControlPanelView: NSView {
             : "Frame generation is off, so output matches the capture rate."
     }
 
+    /// Marks a built-in profile whose values were changed. They last until the app quits.
+    func setProfileEdited(_ edited: Bool) {
+        guard edited != isProfileEdited else { return }
+        isProfileEdited = edited
+        refreshSummary()
+    }
+
+    private var isProfileEdited = false
+
     private func refreshSummary() {
         var parts: [String] = []
         if let upscaler = upscalerDropdown.titleOfSelectedItem {
             parts.append(upscaler)
         }
-        parts.append(String(format: "%.2f×", outputScaleSlider.floatValue))
+        switch selectedResolutionMode {
+        case .automatic:
+            break
+        case .native:
+            parts.append("Native resolution")
+        case .manual:
+            parts.append("\(inputResolutionField.size.description) → \(outputResolutionField.size.description)")
+        }
         if let mode = selectedFrameGenerationMode {
             parts.append("\(mode.title) frame generation")
         } else {
@@ -1096,6 +1174,9 @@ final class ControlPanelView: NSView {
         if resolvedTargetFPS > 0 {
             parts.append("\(resolvedTargetFPS) fps output")
         }
+        if isProfileEdited {
+            parts.append("Edited: press + to keep")
+        }
         summaryText = parts.joined(separator: "  ·  ")
         if page == .controls {
             profileSummaryLabel.stringValue = summaryText
@@ -1103,7 +1184,15 @@ final class ControlPanelView: NSView {
     }
 
     private func syncDependentControls() {
-        let dynamicEnabled = dynamicResolutionSwitch.isOn
+        let manual = selectedResolutionMode == .manual
+        inputResolutionField.isEnabled = manual
+        outputResolutionField.isEnabled = manual
+        aspectControl.isEnabled = manual
+        placementControl.isEnabled = manual
+        // Dynamic resolution changes the capture size itself, which Native and Manual fix.
+        let automatic = selectedResolutionMode == .automatic
+        dynamicResolutionSwitch.isEnabled = automatic
+        let dynamicEnabled = dynamicResolutionSwitch.isOn && automatic
         for (slider, label) in [(dynamicMinSlider, dynamicMinValueLabel), (dynamicMaxSlider, dynamicMaxValueLabel)] {
             slider.isEnabled = dynamicEnabled
             label.textColor = dynamicEnabled ? .secondaryLabelColor : .tertiaryLabelColor
@@ -1168,6 +1257,10 @@ final class ControlPanelView: NSView {
         delegate?.controlPanelDidRequestRefreshSources(self)
     }
 
+    @objc private func handleChooseSource() {
+        delegate?.controlPanelDidRequestChooseSource(self)
+    }
+
     @objc private func handleAddProfile() {
         delegate?.controlPanelDidRequestAddProfile(self)
     }
@@ -1225,17 +1318,33 @@ final class ControlPanelView: NSView {
         delegate?.controlPanel(self, didChangeQueueDepth: value)
     }
 
-    @objc private func handleOutputScaleChanged() {
+    @objc private func handleResolutionModeChanged() {
         guard !isApplyingValues else { return }
-        let value = outputScaleSlider.floatValue
-        outputScaleValueLabel.stringValue = String(format: "%.2f×", value)
+        syncDependentControls()
         refreshSummary()
-        delegate?.controlPanel(self, didChangeOutputScale: value)
+        delegate?.controlPanel(self, didChangeResolutionMode: selectedResolutionMode)
     }
 
-    @objc private func handleMatchOutputResolutionChanged() {
+    private var selectedResolutionMode: ResolutionMode {
+        let modes = ResolutionMode.allCases
+        let index = resolutionModeControl.selectedSegment
+        return modes.indices.contains(index) ? modes[index] : .automatic
+    }
+
+    @objc private func handlePlacementChanged() {
         guard !isApplyingValues else { return }
-        delegate?.controlPanel(self, didToggleMatchOutputResolution: matchOutputResolutionSwitch.isOn)
+        let placements = OutputPlacement.allCases
+        let index = placementControl.selectedSegment
+        guard placements.indices.contains(index) else { return }
+        delegate?.controlPanel(self, didChangeOutputPlacement: placements[index])
+    }
+
+    @objc private func handleAspectModeChanged() {
+        guard !isApplyingValues else { return }
+        let modes = AspectMode.allCases
+        let index = aspectControl.selectedSegment
+        guard modes.indices.contains(index) else { return }
+        delegate?.controlPanel(self, didChangeAspectMode: modes[index])
     }
 
     @objc private func handleSharpnessChanged() {

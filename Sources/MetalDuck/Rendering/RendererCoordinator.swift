@@ -10,6 +10,9 @@ private struct PresentUniforms {
     var texelSize: SIMD2<Float>
     var sharpness: Float
     var blendFactor: Float
+    /// The part of the picture to show, as a share of it: origin and size.
+    var uvOrigin: SIMD2<Float> = SIMD2<Float>(0, 0)
+    var uvSize: SIMD2<Float> = SIMD2<Float>(1, 1)
 }
 
 struct RendererStats {
@@ -24,10 +27,24 @@ struct RendererStats {
     var effectiveScale: Float
 }
 
-enum RendererCoordinatorError: Error {
-    case shaderCompilationFailed
+enum RendererCoordinatorError: LocalizedError {
+    case shaderSourceMissing
+    case shaderCompilationFailed(String)
     case functionLookupFailed
     case pipelineCreationFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .shaderSourceMissing:
+            return "Present.metal was not found in the app's resources. Reinstall MetalDuck, or rebuild it with `swift build`."
+        case .shaderCompilationFailed(let reason):
+            return "The Metal shaders did not compile: \(reason)"
+        case .functionLookupFailed:
+            return "The Metal shaders are missing the present functions."
+        case .pipelineCreationFailed:
+            return "The Metal render pipeline could not be created."
+        }
+    }
 }
 
 final class RendererCoordinator: NSObject {
@@ -51,6 +68,8 @@ final class RendererCoordinator: NSObject {
 
 
     private let statsLock = NSLock()
+    /// Frames the source sent, before repeats are skipped and the rate cap is applied.
+    private var sourceFrameCounter: Int = 0
     private var rawCaptureFrameCounter: Int = 0
     private var presentFrameCounter: Int = 0
     private var generatedFrameCounter: Int = 0
@@ -114,9 +133,13 @@ final class RendererCoordinator: NSObject {
     private var library: MTLLibrary
 
     private var running = false
-    private var smoothedPresentFrameTime: Double = 1.0 / 60.0
-    private var lastPresentHostTime: CFTimeInterval?
-    private var dynamicScaleFactor: Float = 1.0
+    /// The part of the source's picture the overlay shows (`OverlayPlan.sourceCrop`).
+    private var sourceCrop = OverlayPlan.wholePicture
+    /// Dynamic resolution: the share of its usual size each side is captured at, when it
+    /// last moved, and a running average of the GPU time one drawn frame takes.
+    private var dynamicInputScale: Double = 1.0
+    private var lastDynamicStepTime: CFTimeInterval = 0
+    private var smoothedGPUFrameTime: Double = 0
     private var loggedMetalFXFailure = false
 
     @MainActor
@@ -158,6 +181,12 @@ final class RendererCoordinator: NSObject {
         running
     }
 
+    /// The overlay shows only this part of the source's picture: the source is partly
+    /// off screen, or the overlay leaves a strip of it uncovered.
+    func setSourceCrop(_ crop: CGRect) {
+        renderLock.withLock { sourceCrop = crop }
+    }
+
     var currentCaptureConfiguration: CaptureConfiguration {
         captureConfiguration
     }
@@ -166,6 +195,9 @@ final class RendererCoordinator: NSObject {
     func start() async throws {
         // Draw the clear colour while the stream spins up, as before.
         startDisplayLink()
+        // The capture service keeps the last session's dynamic scale. Reset it before the
+        // stream opens, or it opens small and is resized again a moment later.
+        captureService.setDynamicInputScale(1.0)
         do {
             try await captureService.start()
         } catch {
@@ -177,10 +209,10 @@ final class RendererCoordinator: NSObject {
             firstFrameShown = false
             resetFrameState()
             frameGenerationEngine.reset()
-            lastPresentHostTime = nil
-            smoothedPresentFrameTime = 1.0 / 60.0
-            dynamicScaleFactor = 1.0
+            dynamicInputScale = 1.0
+            lastDynamicStepTime = CACurrentMediaTime()
         }
+        statsLock.withLock { smoothedGPUFrameTime = 0 }
         let settings = settingsStore.snapshot()
         PipelineLog.shared.logSessionRunning(
             settings: settings,
@@ -338,6 +370,13 @@ final class RendererCoordinator: NSObject {
             self.ingest(frame: frame, arrival: arrival)
         }
 
+        captureService.onSourceFrame = { [weak self] in
+            guard let self else { return }
+            self.statsLock.lock()
+            self.sourceFrameCounter += 1
+            self.statsLock.unlock()
+        }
+
         captureService.onError = { [weak self] error in
             PipelineLog.shared.event("capture", "stream stopped with error: \(error.localizedDescription)")
             if let self {
@@ -392,6 +431,7 @@ final class RendererCoordinator: NSObject {
         lastEffectiveScale = 1.0
 
         statsLock.lock()
+        sourceFrameCounter = 0
         rawCaptureFrameCounter = 0
         presentFrameCounter = 0
         generatedFrameCounter = 0
@@ -409,7 +449,7 @@ final class RendererCoordinator: NSObject {
         do {
             library = try device.makeLibrary(source: source, options: nil)
         } catch {
-            throw RendererCoordinatorError.shaderCompilationFailed
+            throw RendererCoordinatorError.shaderCompilationFailed(error.localizedDescription)
         }
 
         guard let vertexFunction = library.makeFunction(name: "vertexFullscreen"),
@@ -451,7 +491,10 @@ final class RendererCoordinator: NSObject {
         return (pipelineState, linearSampler, nearestSampler, library)
     }
 
-    private static func loadPresentShaderSource() throws -> String {
+    /// Reads `Present.metal`, which is bundled as source and compiled at launch (see
+    /// Package.swift). `.copy("Rendering/Shaders")` puts it in a `Shaders` folder in the
+    /// resource bundle; the other places are tried in case the layout differs.
+    static func loadPresentShaderSource() throws -> String {
         let resourceLocations: [(name: String, subdirectory: String?)] = [
             ("Present", "Rendering/Shaders"),
             ("Present", "Shaders"),
@@ -471,83 +514,8 @@ final class RendererCoordinator: NSObject {
             }
         }
 
-        // Guaranteed fallback to keep startup resilient when SPM resource path differs.
-        return """
-#include <metal_stdlib>
-using namespace metal;
-
-struct PresentUniforms {
-    float2 contentScale;
-    float2 texelSize;
-    float sharpness;
-    float blendFactor;
-};
-
-struct VertexOut {
-    float4 position [[position]];
-    float2 uv;
-};
-
-vertex VertexOut vertexFullscreen(uint vertexID [[vertex_id]], constant PresentUniforms &uniforms [[buffer(0)]]) {
-    constexpr float2 positions[3] = {
-        float2(-1.0, -1.0),
-        float2(3.0, -1.0),
-        float2(-1.0, 3.0)
-    };
-
-    constexpr float2 uvs[3] = {
-        float2(0.0, 1.0),
-        float2(2.0, 1.0),
-        float2(0.0, -1.0)
-    };
-
-    VertexOut out;
-    float2 position = positions[vertexID];
-    position *= uniforms.contentScale;
-    out.position = float4(position, 0.0, 1.0);
-    out.uv = uvs[vertexID];
-    return out;
-}
-
-fragment float4 fragmentPresent(
-    VertexOut in [[stage_in]],
-    texture2d<float> sourceTextureA [[texture(0)]],
-    texture2d<float> sourceTextureB [[texture(1)]],
-    sampler sourceSampler [[sampler(0)]],
-    constant PresentUniforms &uniforms [[buffer(0)]]
-) {
-    float2 uv = saturate(in.uv);
-    float blendFactor = saturate(uniforms.blendFactor);
-    float3 centerA = sourceTextureA.sample(sourceSampler, uv).rgb;
-    float3 centerB = sourceTextureB.sample(sourceSampler, uv).rgb;
-    float3 center = mix(centerA, centerB, blendFactor);
-
-    if (uniforms.sharpness <= 0.001) {
-        return float4(center, 1.0);
-    }
-
-    float2 tx = uniforms.texelSize;
-    float3 northA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(0.0, -tx.y))).rgb;
-    float3 southA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(0.0, tx.y))).rgb;
-    float3 eastA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(tx.x, 0.0))).rgb;
-    float3 westA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(-tx.x, 0.0))).rgb;
-
-    float3 northB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(0.0, -tx.y))).rgb;
-    float3 southB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(0.0, tx.y))).rgb;
-    float3 eastB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(tx.x, 0.0))).rgb;
-    float3 westB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(-tx.x, 0.0))).rgb;
-
-    float3 north = mix(northA, northB, blendFactor);
-    float3 south = mix(southA, southB, blendFactor);
-    float3 east = mix(eastA, eastB, blendFactor);
-    float3 west = mix(westA, westB, blendFactor);
-    float3 neighbors = (north + south + east + west) * 0.25;
-    float amount = uniforms.sharpness * 1.35;
-    float3 sharpened = center + (center - neighbors) * amount;
-    float3 color = clamp(sharpened, float3(0.0), float3(1.0));
-    return float4(color, 1.0);
-}
-"""
+        // No fallback: a cut-down shader would start the app with frame generation broken.
+        throw RendererCoordinatorError.shaderSourceMissing
     }
 
     private func ensureReusableTexture(
@@ -765,70 +733,42 @@ fragment float4 fragmentPresent(
         return texture
     }
 
-    private func presentationScale(
-        sourceTexture: MTLTexture,
-        drawableSize: CGSize
-    ) -> SIMD2<Float> {
-        let sourceAspect = Float(sourceTexture.width) / Float(max(1, sourceTexture.height))
-        let drawableAspect = Float(drawableSize.width) / Float(max(1, drawableSize.height))
-
-        // Fill output to avoid visible black bars; this crops the longer axis.
-        if sourceAspect > drawableAspect {
-            return SIMD2<Float>(sourceAspect / drawableAspect, 1.0)
+    /// Dynamic resolution. Frame generation works at capture size, so that is what gives
+    /// GPU time back: when a drawn frame takes most of its slot, capture each side 10%
+    /// smaller; when it takes under half, 10% larger. One step a second at most, because
+    /// each step resizes the stream and empties the frame ring.
+    private func updateDynamicResolution(settings: RenderSettings, targetFPS: Int) {
+        guard settings.dynamicResolutionActive else {
+            if dynamicInputScale != 1.0 {
+                dynamicInputScale = 1.0
+                captureService.setDynamicInputScale(1.0)
+            }
+            return
         }
-
-        return SIMD2<Float>(1.0, drawableAspect / sourceAspect)
-    }
-
-    private func updatePresentFrameTime() {
         let now = CACurrentMediaTime()
-        if let lastPresentHostTime {
-            let delta = max(1.0 / 240.0, now - lastPresentHostTime)
-            smoothedPresentFrameTime = (smoothedPresentFrameTime * 0.9) + (delta * 0.1)
+        guard now - lastDynamicStepTime >= 1.0 else { return }
+        lastDynamicStepTime = now
+
+        let gpuTime = statsLock.withLock { smoothedGPUFrameTime }
+        guard gpuTime > 0 else { return }
+        let slot = 1.0 / Double(max(targetFPS, 1))
+        let low = Double(min(settings.dynamicScaleMinimum, settings.dynamicScaleMaximum))
+        let high = Double(max(settings.dynamicScaleMinimum, settings.dynamicScaleMaximum))
+
+        var scale = dynamicInputScale
+        if gpuTime > slot * 0.8 {
+            scale -= 0.1
+        } else if gpuTime < slot * 0.45 {
+            scale += 0.1
         }
-        lastPresentHostTime = now
-    }
-
-    private func effectiveScale(
-        for settings: RenderSettings,
-        inputTexture: MTLTexture,
-        drawableSize: CGSize
-    ) -> Float {
-        let manualScale = max(0.5, min(settings.outputScale, 3.0))
-        let baseScale: Float
-
-        if settings.matchOutputResolution {
-            let drawableWidth = max(1.0, Float(drawableSize.width))
-            let drawableHeight = max(1.0, Float(drawableSize.height))
-            let scaleX = drawableWidth / Float(max(1, inputTexture.width))
-            let scaleY = drawableHeight / Float(max(1, inputTexture.height))
-            // In match mode, keep fit-to-window as the base and allow manualScale
-            // as a multiplicative bias so user changes always have visible effect.
-            let fitScale = max(0.5, min(min(scaleX, scaleY), 3.0))
-            // The factor can lower the output below the fit (cheaper), but never above it:
-            // pixels past the drawable are rendered, then thrown away when drawn. On a
-            // full-screen 4× session that was about a third of the GPU's work per frame.
-            baseScale = max(0.5, min(fitScale * manualScale, fitScale))
-        } else {
-            baseScale = manualScale
-        }
-
-        guard settings.dynamicResolutionEnabled else {
-            dynamicScaleFactor = 1.0
-            return baseScale
-        }
-
-        let targetFPS = Double(max(settings.targetPresentationFPS, 30))
-        let targetFrameTime = 1.0 / targetFPS
-
-        if smoothedPresentFrameTime > (targetFrameTime * 1.06) {
-            dynamicScaleFactor -= 0.02
-        } else if smoothedPresentFrameTime < (targetFrameTime * 0.92) {
-            dynamicScaleFactor += 0.01
-        }
-
-        dynamicScaleFactor = max(settings.dynamicScaleMinimum, min(dynamicScaleFactor, settings.dynamicScaleMaximum))
-        return baseScale * dynamicScaleFactor
+        scale = min(max(scale, low), min(high, 1.0))
+        guard abs(scale - dynamicInputScale) > 0.001 else { return }
+        dynamicInputScale = scale
+        PipelineLog.shared.event("upscale", String(
+            format: "dynamic resolution: GPU %.1f ms of a %.1f ms slot, capture now at %d%% per side",
+            gpuTime * 1000, slot * 1000, Int((scale * 100).rounded())
+        ))
+        captureService.setDynamicInputScale(scale)
     }
 
     private func preferredPresentationFPS(for settings: RenderSettings) -> Int {
@@ -850,64 +790,59 @@ fragment float4 fragmentPresent(
         return min(userTarget, fgCeiling)
     }
 
+    /// Scales `inputTexture` to `target`. MetalFX only scales up, so a smaller target, or
+    /// one that is smaller on one side, takes the plain resample.
     private func upscaleIfNeeded(
         commandBuffer: MTLCommandBuffer,
         inputTexture: MTLTexture,
         scratchBuffer: inout MTLTexture?,
         settings: RenderSettings,
-        scale: Float
-    ) -> (texture: MTLTexture, fellBack: Bool) {
-        let outputWidth = max(1, Int(Float(inputTexture.width) * scale))
-        let outputHeight = max(1, Int(Float(inputTexture.height) * scale))
-
-        if outputWidth == inputTexture.width, outputHeight == inputTexture.height {
-            return (inputTexture, false)
+        target: PixelSize
+    ) -> (texture: MTLTexture, algorithm: String, fellBack: Bool) {
+        let input = PixelSize(width: inputTexture.width, height: inputTexture.height)
+        if target == input {
+            return (inputTexture, "identity", false)
+        }
+        guard let outputTexture = ensureReusableTexture(
+            texture: &scratchBuffer,
+            width: target.width,
+            height: target.height,
+            pixelFormat: inputTexture.pixelFormat
+        ) else {
+            return (inputTexture, "identity", true)
         }
 
-        switch settings.upscalingAlgorithm {
-        case .nativeLinear:
-            guard let outputTexture = ensureReusableTexture(
-                texture: &scratchBuffer,
-                width: outputWidth,
-                height: outputHeight,
-                pixelFormat: inputTexture.pixelFormat
-            ) else {
-                return (inputTexture, false)
-            }
-
-            encodeNativeResample(
-                commandBuffer: commandBuffer,
-                sourceTexture: inputTexture,
-                destinationTexture: outputTexture,
-                samplingMode: settings.samplingMode
-            )
-            return (outputTexture, false)
-
-        case .metalFXSpatial, .metalFXTemporal:
-            guard let outputTexture = ensureReusableTexture(
-                texture: &scratchBuffer,
-                width: outputWidth,
-                height: outputHeight,
-                pixelFormat: inputTexture.pixelFormat
-            ) else {
-                return (inputTexture, true)
-            }
-
+        if settings.upscalingAlgorithm == .metalFXSpatial, ScalePlan.canUpscale(from: input, to: target) {
             do {
                 try upscaler.encode(
                     commandBuffer: commandBuffer,
                     inputTexture: inputTexture,
                     outputTexture: outputTexture
                 )
-                return (outputTexture, false)
+                return (outputTexture, UpscalingAlgorithm.metalFXSpatial.rawValue, false)
             } catch {
                 if !loggedMetalFXFailure {
                     loggedMetalFXFailure = true
-                    PipelineLog.shared.event("upscale", "MetalFX failed: \(error.localizedDescription)")
+                    PipelineLog.shared.event("upscale", "MetalFX failed, using the plain resample: \(error.localizedDescription)")
                 }
-                return (inputTexture, true)
+                encodeNativeResample(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: inputTexture,
+                    destinationTexture: outputTexture,
+                    samplingMode: .linear
+                )
+                return (outputTexture, UpscalingAlgorithm.nativeLinear.rawValue, true)
             }
         }
+
+        encodeNativeResample(
+            commandBuffer: commandBuffer,
+            sourceTexture: inputTexture,
+            destinationTexture: outputTexture,
+            // Shrinking with nearest sampling drops rows and columns outright.
+            samplingMode: settings.upscalingAlgorithm == .nativeLinear ? settings.samplingMode : .linear
+        )
+        return (outputTexture, UpscalingAlgorithm.nativeLinear.rawValue, false)
     }
 
     private func resolvePresentationTextures(
@@ -1082,7 +1017,8 @@ fragment float4 fragmentPresent(
             let captureFPS = Double(rawCaptureFrameCounter) / elapsed
             let presentFPS = Double(presentFrameCounter) / elapsed
             let generatedFPS = Double(generatedFrameCounter) / elapsed
-            let sourceFPS = captureFPS
+            let sourceFPS = Double(sourceFrameCounter) / elapsed
+            sourceFrameCounter = 0
             rawCaptureFrameCounter = 0
             presentFrameCounter = 0
             generatedFrameCounter = 0
@@ -1133,15 +1069,22 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
             return
         }
         let renderPassDescriptor = Self.renderPass(for: drawable)
-        let drawableSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
         targetPresentTime = targetTime
         if running {
+            // The handler runs on a Metal thread. It only touches `smoothedGPUFrameTime`,
+            // under the stats lock.
+            let owner = UncheckedWeakBox(self)
             commandBuffer.addCompletedHandler { buffer in
-                PipelineLog.shared.noteGPUTime(milliseconds: (buffer.gpuEndTime - buffer.gpuStartTime) * 1000)
+                let gpuTime = buffer.gpuEndTime - buffer.gpuStartTime
+                PipelineLog.shared.noteGPUTime(milliseconds: gpuTime * 1000)
+                guard let self = owner.value, gpuTime > 0 else { return }
+                self.statsLock.withLock {
+                    self.smoothedGPUFrameTime = self.smoothedGPUFrameTime == 0
+                        ? gpuTime
+                        : self.smoothedGPUFrameTime * 0.9 + gpuTime * 0.1
+                }
             }
         }
-
-        updatePresentFrameTime()
 
         guard running else {
             if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
@@ -1159,6 +1102,7 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
             linkFrameRate = targetFPS
             Self.apply(frameRate: targetFPS, to: link)
         }
+        updateDynamicResolution(settings: settings, targetFPS: targetFPS)
 
         guard let presentation = resolvePresentationTextures(
             commandBuffer: commandBuffer,
@@ -1180,20 +1124,26 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
             Task { @MainActor in callback?() }
         }
 
-        // Now upscale the presentation textures (either the real frame or the generated frame)
-        let scale = effectiveScale(
-            for: settings,
-            inputTexture: presentation.primary,
-            drawableSize: drawableSize
+        // Scale the picture that will be shown (a real frame or a generated one).
+        let drawablePixels = PixelSize(width: drawable.texture.width, height: drawable.texture.height)
+        let inputPixels = PixelSize(width: presentation.primary.width, height: presentation.primary.height)
+        let aspectMode = settings.effectiveAspectMode
+        // Over the source the overlay may show only part of the picture; elsewhere all of it.
+        let crop = settings.effectivePlacement == .overSource ? sourceCrop : OverlayPlan.wholePicture
+        let target = ScalePlan.renderSize(
+            input: inputPixels,
+            requested: settings.requestedOutput,
+            drawable: ScalePlan.drawable(drawablePixels, showing: crop),
+            aspect: aspectMode
         )
-        lastEffectiveScale = scale
-        
+        lastEffectiveScale = Float(target.width) / Float(max(inputPixels.width, 1))
+
         let primaryUpscale = upscaleIfNeeded(
             commandBuffer: commandBuffer,
             inputTexture: presentation.primary,
             scratchBuffer: &upscaledScratchTexture,
             settings: settings,
-            scale: scale
+            target: target
         )
         let finalPrimary = primaryUpscale.texture
 
@@ -1208,22 +1158,14 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
                 inputTexture: presentation.secondary,
                 scratchBuffer: &secondaryUpscaledScratchTexture,
                 settings: settings,
-                scale: scale
+                target: target
             )
             finalSecondary = secondaryUpscale.texture
             secondaryFellBack = secondaryUpscale.fellBack
         }
 
-        let upscaleAlgorithm: String
-        if !primaryUpscale.fellBack,
-           finalPrimary.width == presentation.primary.width,
-           finalPrimary.height == presentation.primary.height {
-            upscaleAlgorithm = "identity"
-        } else {
-            upscaleAlgorithm = settings.upscalingAlgorithm.rawValue
-        }
         PipelineLog.shared.noteUpscale(
-            algorithm: upscaleAlgorithm,
+            algorithm: primaryUpscale.algorithm,
             inputWidth: presentation.primary.width,
             inputHeight: presentation.primary.height,
             outputWidth: finalPrimary.width,
@@ -1231,7 +1173,6 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
             fellBack: primaryUpscale.fellBack || secondaryFellBack
         )
 
-        
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             commandBuffer.present(drawable)
             commandBuffer.commit()
@@ -1241,14 +1182,25 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
         encoder.setRenderPipelineState(renderPipelineState)
         lastOutputTexture = finalPrimary
 
+        // The shape of the part that is shown, not of the whole texture.
+        let presentScale = ScalePlan.presentScale(
+            picture: PixelSize(
+                width: max(1, Int((CGFloat(finalPrimary.width) * crop.width).rounded())),
+                height: max(1, Int((CGFloat(finalPrimary.height) * crop.height).rounded()))
+            ),
+            drawable: drawablePixels,
+            aspect: aspectMode
+        )
         var uniforms = PresentUniforms(
-            contentScale: presentationScale(sourceTexture: finalPrimary, drawableSize: drawableSize),
+            contentScale: SIMD2<Float>(presentScale.x, presentScale.y),
             texelSize: SIMD2<Float>(
                 1.0 / Float(max(1, finalPrimary.width)),
                 1.0 / Float(max(1, finalPrimary.height))
             ),
             sharpness: max(0.0, min(settings.sharpness, 1.0)),
-            blendFactor: presentation.blendFactor
+            blendFactor: presentation.blendFactor,
+            uvOrigin: SIMD2<Float>(Float(crop.minX), Float(crop.minY)),
+            uvSize: SIMD2<Float>(Float(crop.width), Float(crop.height))
         )
 
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<PresentUniforms>.stride, index: 0)
@@ -1327,6 +1279,13 @@ private final class RenderThread: @unchecked Sendable {
 /// Hands Metal and Core Animation objects to the render thread. Each is used there only.
 private final class UncheckedBox<Value>: @unchecked Sendable {
     let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+/// A weak reference handed to a Metal completion handler. What the handler reads through
+/// it has to be guarded by a lock.
+private final class UncheckedWeakBox<Value: AnyObject>: @unchecked Sendable {
+    weak var value: Value?
     init(_ value: Value) { self.value = value }
 }
 

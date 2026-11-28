@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import MetalKit
+@preconcurrency import ScreenCaptureKit
 
 @MainActor
 final class MainViewController: NSViewController {
@@ -11,6 +12,8 @@ final class MainViewController: NSViewController {
     }
 
     private static let showHUDKey = "com.metalduck.showHUD"
+    private static let lastSourceBundleKey = "com.metalduck.lastSourceBundleID"
+    private static let lastSourceTitleKey = "com.metalduck.lastSourceWindowTitle"
 
     private let controlPanel = ControlPanelView(frame: .zero)
     private let renderer: RendererCoordinator
@@ -19,20 +22,28 @@ final class MainViewController: NSViewController {
     private let overlayController: ScalingOverlayController
     private let menuBar = MenuBarController()
     private let outsideClickDismisser = OutsideClickDismisser()
+    private let contentPicker = ContentPicker()
+    /// What was chosen in the system picker.
+    private var pickedContent: PickedContent?
+    /// Start was pressed with nothing chosen: start once the picker returns.
+    private var startsAfterPick = false
 
     private var currentProcessObservation: NSKeyValueObservation?
 
-    private var autoRecoveryAttemptCount = 0
-    private var lastAutoRecoveryTime: CFTimeInterval = 0
+    /// The one capture configuration. Every change goes through `updateCaptureConfiguration`,
+    /// which hands it to the renderer and the capture service and saves it to the profile.
+    private var captureConfiguration = ProfileManager.shared.activeProfile.capture
 
-    private var captureConfiguration = CaptureConfiguration(framesPerSecond: 60, queueDepth: 5)
-
-    private var selectedCaptureMode: CaptureModeChoice = .automatic
+    private var selectedCaptureMode: CaptureModeChoice = .picked
     private var selectedDisplayIndex: Int = 0
     private var selectedWindowIndex: Int = 0
+    /// The lists are re-sorted on every refresh, so the selection is kept by identifier.
+    private var selectedDisplayID: CGDirectDisplayID?
+    private var selectedWindowID: CGWindowID?
 
     private var displayEntries: [CaptureEntry] = []
     private var windowEntries: [CaptureEntry] = []
+    private var windowSources: [CaptureWindowSource] = []
     private var lastStatsUpdateTime: CFTimeInterval?
     private var captureReconfiguration: Task<Void, Never>?
     private var captureConfigurationPending = false
@@ -57,17 +68,9 @@ final class MainViewController: NSViewController {
 
         super.init(nibName: nil, bundle: nil)
 
-        switch initialTarget {
-        case .automatic:
-            selectedCaptureMode = .automatic
-        case .display:
-            selectedCaptureMode = .display
-        case .window:
-            selectedCaptureMode = .window
-        }
-
         controlPanel.delegate = self
         wireRendererCallbacks()
+        wireContentPicker()
     }
 
     @available(*, unavailable)
@@ -98,7 +101,9 @@ final class MainViewController: NSViewController {
 
     func start() async {
         await refreshCaptureSources()
+        restoreLastPickedSource()
         controlPanel.setCaptureMode(selectedCaptureMode)
+        controlPanel.setPickedSource(pickedContent?.title)
         applyCaptureTargetSelection()
         
         controlPanel.setProfiles(profileManager.profiles, activeId: profileManager.activeProfileId)
@@ -130,6 +135,7 @@ final class MainViewController: NSViewController {
         }
         selectedCaptureMode = .window
         selectedWindowIndex = index
+        selectedWindowID = windowSources[index].windowID
         controlPanel.setCaptureMode(.window)
         applyCaptureModeToPicker()
         controlPanelDidPressStart(controlPanel)
@@ -165,6 +171,9 @@ final class MainViewController: NSViewController {
             guard let self else { return }
             PipelineLog.shared.event("session", "stop from the menu bar")
             self.controlPanelDidPressStop(self.controlPanel)
+        }
+        menuBar.onChooseSource = { [weak self] in
+            self?.presentContentPicker()
         }
         menuBar.onShowWindow = { [weak self] in
             guard let window = self?.view.window else { return }
@@ -238,8 +247,20 @@ final class MainViewController: NSViewController {
             }
         }
         
+        // Called on the capture queue with every frame. The settings store is safe to
+        // read from there; the overlay does its work on the main thread.
         renderer.onGeometryUpdate = { [weak self] rect in
-            self?.overlayController.updateFrame(to: rect)
+            guard let self else { return }
+            let settings = self.settingsStore.snapshot()
+            let overlay = UncheckedSendable(self.overlayController)
+            let placement = settings.effectivePlacement
+            let output = settings.requestedOutput
+            DispatchQueue.main.async {
+                overlay.value.updateFrame(to: rect, placement: placement, output: output)
+            }
+        }
+        overlayController.onSourceCrop = { [weak self] crop in
+            self?.renderer.setSourceCrop(crop)
         }
         
         renderer.onError = { [weak self] error in
@@ -254,35 +275,8 @@ final class MainViewController: NSViewController {
     }
 
     private func handleRendererError(_ error: Error) {
-        if (error as? CaptureStaleError) == .framesStalled {
-            let now = CACurrentMediaTime()
-            if now - lastAutoRecoveryTime > 10.0 {
-                autoRecoveryAttemptCount = 0
-            }
-            
-            if autoRecoveryAttemptCount < 3 {
-                autoRecoveryAttemptCount += 1
-                lastAutoRecoveryTime = now
-                controlPanel.setStatus("Tracking new window (Fullscreen?)...", isError: false)
-                
-                PipelineLog.shared.event("capture", "auto-recovery \(autoRecoveryAttemptCount)/3 after stalled frames")
-                Task {
-                    await renderer.stop()
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    let target = self.selectedCaptureTarget()
-                    let config = self.captureConfiguration
-                    try? await self.renderer.reconfigureCapture(target: target)
-                    try? await self.renderer.reconfigureCapture(configuration: config)
-                    try? await self.renderer.start()
-                }
-            } else {
-                controlPanel.setStatus("Capture stalled. Please refresh sources or capture Display.", isError: true)
-                overlayController.setCaptureError("Window lost. Check if window is visible.")
-            }
-        } else {
-            controlPanel.setStatus("Error: \(error.localizedDescription)", isError: true)
-            overlayController.setCaptureError(error.localizedDescription)
-        }
+        controlPanel.setStatus("Error: \(error.localizedDescription)", isError: true)
+        overlayController.setCaptureError(error.localizedDescription)
     }
 
     private func handleRendererStats(_ stats: RendererStats) {
@@ -291,9 +285,6 @@ final class MainViewController: NSViewController {
         overlayController.updateStats(stats)
         if stats.isRunning {
             controlPanel.setStatus("Running")
-            if stats.captureFPS > 5.0 {
-                autoRecoveryAttemptCount = 0
-            }
         }
     }
 
@@ -313,22 +304,19 @@ final class MainViewController: NSViewController {
         displayEntries = catalog.displays.map { source in
             CaptureEntry(title: source.title, target: .display(source.displayID))
         }
-
+        windowSources = catalog.windows
         windowEntries = catalog.windows.map { source in
             CaptureEntry(title: source.title, target: .window(source.windowID))
         }
 
-        if selectedCaptureMode == .window,
-           !windowEntries.isEmpty {
-            let browserHints = ["Firefox", "Google Chrome", "Safari", "Brave", "Arc"]
-            if let browserIndex = windowEntries.firstIndex(where: { entry in
-                browserHints.contains(where: { entry.title.localizedCaseInsensitiveContains($0) })
-            }) {
-                selectedWindowIndex = browserIndex
-            } else {
-                selectedWindowIndex = min(selectedWindowIndex, windowEntries.count - 1)
-            }
-        }
+        // The lists come back in a new order. Find the chosen entries again by identifier;
+        // one that is gone falls back to the first entry.
+        selectedDisplayIndex = catalog.displays.firstIndex { $0.displayID == selectedDisplayID } ?? 0
+        selectedWindowIndex = catalog.windows.firstIndex { $0.windowID == selectedWindowID } ?? 0
+        selectedDisplayID = catalog.displays.indices.contains(selectedDisplayIndex)
+            ? catalog.displays[selectedDisplayIndex].displayID : nil
+        selectedWindowID = catalog.windows.indices.contains(selectedWindowIndex)
+            ? catalog.windows[selectedWindowIndex].windowID : nil
 
         applyCaptureModeToPicker()
         applyCaptureTargetSelection()
@@ -337,6 +325,9 @@ final class MainViewController: NSViewController {
 
     private func applyCaptureModeToPicker() {
         switch selectedCaptureMode {
+        case .picked:
+            controlPanel.setPickedSource(pickedContent?.title)
+
         case .automatic:
             controlPanel.setCaptureSourceTitles(["Automatic (Window preferred)"], selectedIndex: 0)
 
@@ -358,6 +349,9 @@ final class MainViewController: NSViewController {
 
     private func selectedCaptureTarget() -> CaptureTarget {
         switch selectedCaptureMode {
+        case .picked:
+            // Nothing chosen yet: Start opens the picker before it gets this far.
+            return pickedContent.map { .picked($0) } ?? .window(nil)
         case .automatic:
             return .automatic
         case .display:
@@ -370,6 +364,9 @@ final class MainViewController: NSViewController {
     }
 
     private func applyCaptureTargetSelection() {
+        if selectedCaptureMode == .picked, pickedContent == nil {
+            return
+        }
         let target = selectedCaptureTarget()
 
         Task { [weak self] in
@@ -394,6 +391,12 @@ final class MainViewController: NSViewController {
     /// rebuilt for every step of the drag.
     private func updateCaptureConfiguration(_ mutate: (inout CaptureConfiguration) -> Void) {
         mutate(&captureConfiguration)
+        profileManager.updateActiveProfile(capture: captureConfiguration)
+        controlPanel.setProfileEdited(profileManager.isActiveBuiltInEdited)
+        pushCaptureConfiguration()
+    }
+
+    private func pushCaptureConfiguration() {
         captureConfigurationPending = true
         guard captureReconfiguration == nil else { return }
 
@@ -412,6 +415,11 @@ final class MainViewController: NSViewController {
 
     private func updateRenderSettings(syncUI: Bool = false, _ mutate: (inout RenderSettings) -> Void) {
         let updated = settingsStore.update(action: mutate)
+        // Frames only re-place the overlay when the source's picture changes, so a paused
+        // video would keep the old placement until playback resumed.
+        overlayController.replan(placement: updated.effectivePlacement, output: updated.requestedOutput)
+        profileManager.updateActiveProfile(settings: updated)
+        controlPanel.setProfileEdited(profileManager.isActiveBuiltInEdited)
         if syncUI {
             controlPanel.apply(settings: updated, capture: captureConfiguration, profileName: profileManager.activeProfile.name)
         }
@@ -433,6 +441,10 @@ final class MainViewController: NSViewController {
             return displayID
         case .window(let windowID):
             return displayIDForWindow(windowID) ?? displayIDForScreen(view.window?.screen)
+        case .picked(let content):
+            return content.displayID
+                ?? displayIDForWindow(content.windowID)
+                ?? displayIDForScreen(view.window?.screen)
         case .automatic:
             return displayIDForFrontmostExternalWindow() ?? displayIDForScreen(view.window?.screen)
         }
@@ -533,9 +545,93 @@ final class MainViewController: NSViewController {
         }
     }
 
+    // MARK: - System picker
+
+    private func wireContentPicker() {
+        contentPicker.onPick = { [weak self] filter in
+            let box = UncheckedSendable(filter)
+            Task { @MainActor in
+                await self?.handlePicked(box.value)
+            }
+        }
+        contentPicker.onCancel = { [weak self] in
+            self?.startsAfterPick = false
+        }
+        contentPicker.onError = { [weak self] error in
+            guard let self else { return }
+            self.startsAfterPick = false
+            PipelineLog.shared.event("capture", "the system picker could not open: \(error.localizedDescription)")
+            self.controlPanel.setStatus(
+                "The macOS picker could not open. Use Auto, Display or Window instead.",
+                isError: true
+            )
+        }
+    }
+
+    private func presentContentPicker() {
+        // Our own windows by number as well: a build run from .build has no bundle identifier.
+        // A window the window server does not know yet has a number that is not an
+        // identifier at all (zero, negative, or too large), so only exact ones count.
+        let ownWindows = NSApp.windows.compactMap { window -> CGWindowID? in
+            window.windowNumber > 0 ? CGWindowID(exactly: window.windowNumber) : nil
+        }
+        contentPicker.present(excludingWindowIDs: ownWindows)
+    }
+
+    private func handlePicked(_ filter: SCContentFilter) async {
+        guard let content = await PickedContent.resolve(filter) else {
+            startsAfterPick = false
+            controlPanel.setStatus("That choice has no window to show. Choose a window or a display.", isError: true)
+            return
+        }
+        pickedContent = content
+        selectedCaptureMode = .picked
+        controlPanel.setCaptureMode(.picked)
+        controlPanel.setPickedSource(content.title)
+        controlPanel.setStatus("Source: \(content.title)")
+        PipelineLog.shared.event("capture", "picked \(content.title)")
+        rememberPickedSource(content)
+
+        if startsAfterPick {
+            startsAfterPick = false
+            beginScaling()
+        } else {
+            applyCaptureTargetSelection()
+        }
+    }
+
+    /// A filter cannot be saved, so the app and window title are, and looked up again.
+    private func rememberPickedSource(_ content: PickedContent) {
+        let defaults = UserDefaults.standard
+        guard let bundleID = content.bundleID else {
+            defaults.removeObject(forKey: Self.lastSourceBundleKey)
+            defaults.removeObject(forKey: Self.lastSourceTitleKey)
+            return
+        }
+        defaults.set(bundleID, forKey: Self.lastSourceBundleKey)
+        defaults.set(content.windowTitle, forKey: Self.lastSourceTitleKey)
+    }
+
+    /// Shows the window chosen last time as the current source, if that app has one open.
+    private func restoreLastPickedSource() {
+        guard pickedContent == nil,
+              let bundleID = UserDefaults.standard.string(forKey: Self.lastSourceBundleKey) else { return }
+        let title = UserDefaults.standard.string(forKey: Self.lastSourceTitleKey) ?? ""
+        let candidates = windowSources.filter { $0.bundleID == bundleID }
+        // The same title if it is still there; otherwise the app's largest window (the
+        // list is sorted by area).
+        guard let source = candidates.first(where: { !title.isEmpty && $0.windowTitle == title }) ?? candidates.first else {
+            return
+        }
+        pickedContent = PickedContent(window: source.window)
+    }
+
     private func applyProfile(_ profile: Profile) {
-        applySettings(profile.settings)
-        applyCaptureConfiguration(profile.capture)
+        settingsStore.replace(with: profile.settings)
+        // The input size is a render setting that the capture stream carries out.
+        var capture = profile.capture
+        capture.inputResolution = profile.settings.requestedInput
+        applyCaptureConfiguration(capture)
         alignOutputTarget(syncUI: false)
         controlPanel.apply(
             settings: settingsStore.snapshot(),
@@ -545,23 +641,9 @@ final class MainViewController: NSViewController {
         updateWindowTitle()
     }
 
-    private func applySettings(_ settings: RenderSettings) {
-        settingsStore.upscalingAlgorithm = settings.upscalingAlgorithm
-        settingsStore.outputScale = settings.outputScale
-        settingsStore.matchOutputResolution = settings.matchOutputResolution
-        settingsStore.samplingMode = settings.samplingMode
-        settingsStore.sharpness = settings.sharpness
-        settingsStore.dynamicResolutionEnabled = settings.dynamicResolutionEnabled
-        settingsStore.dynamicScaleMinimum = settings.dynamicScaleMinimum
-        settingsStore.dynamicScaleMaximum = settings.dynamicScaleMaximum
-        settingsStore.targetPresentationFPS = settings.targetPresentationFPS
-        settingsStore.frameGenerationEnabled = settings.frameGenerationEnabled
-        settingsStore.frameGenerationMode = settings.frameGenerationMode
-        settingsStore.artifactGuard = settings.artifactGuard
-    }
-
     private func applyCaptureConfiguration(_ config: CaptureConfiguration) {
         self.captureConfiguration = config
+        pushCaptureConfiguration()
     }
 
     override var acceptsFirstResponder: Bool {
@@ -603,7 +685,19 @@ extension MainViewController: ControlPanelViewDelegate {
             presentTransientSheet(sheet)
             return
         }
+        // Nothing chosen yet: choosing is the first step of starting.
+        if selectedCaptureMode == .picked, pickedContent == nil {
+            startsAfterPick = true
+            panel.setStatus("Choose what to scale.")
+            presentContentPicker()
+            return
+        }
         beginScaling()
+    }
+
+    func controlPanelDidRequestChooseSource(_ panel: ControlPanelView) {
+        startsAfterPick = false
+        presentContentPicker()
     }
 
     private func beginScaling() {
@@ -623,6 +717,10 @@ extension MainViewController: ControlPanelViewDelegate {
         Task { [weak self] in
             guard let self else { return }
             do {
+                // Wait for any change still on its way, then make sure the stream starts
+                // with what the panel shows.
+                await self.captureReconfiguration?.value
+                try await self.renderer.reconfigureCapture(configuration: self.captureConfiguration)
                 try await self.renderer.reconfigureCapture(target: target)
                 try await self.renderer.start()
                 await MainActor.run {
@@ -677,12 +775,18 @@ extension MainViewController: ControlPanelViewDelegate {
 
     func controlPanel(_ panel: ControlPanelView, didSelectCaptureSourceAt index: Int) {
         switch selectedCaptureMode {
-        case .automatic:
+        case .picked, .automatic:
             break
         case .display:
             selectedDisplayIndex = max(index, 0)
+            if case .display(let id)? = displayEntries.indices.contains(selectedDisplayIndex)
+                ? displayEntries[selectedDisplayIndex].target : nil {
+                selectedDisplayID = id
+            }
         case .window:
             selectedWindowIndex = max(index, 0)
+            selectedWindowID = windowSources.indices.contains(selectedWindowIndex)
+                ? windowSources[selectedWindowIndex].windowID : nil
         }
         applyCaptureTargetSelection()
     }
@@ -715,11 +819,61 @@ extension MainViewController: ControlPanelViewDelegate {
         panel.setStatus("Upscaling: \(algorithm.rawValue)")
     }
 
-    func controlPanel(_ panel: ControlPanelView, didChangeOutputScale scale: Float) {
+    func controlPanel(_ panel: ControlPanelView, didChangeResolutionMode mode: ResolutionMode) {
         updateRenderSettings { settings in
-            settings.outputScale = scale
+            settings.resolutionMode = mode
         }
-        panel.setStatus(String(format: "Scale factor: %.2fx", scale))
+        syncInputResolution()
+        switch mode {
+        case .automatic:
+            panel.setStatus("Resolution: Automatic. Captures up to about 1920×1080 worth of pixels and scales up.")
+        case .native:
+            panel.setStatus("Resolution: Native. The source at its own size, frame generation only.")
+        case .manual:
+            panel.setStatus("Resolution: Manual")
+        }
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeInputResolution size: PixelSize) {
+        updateRenderSettings { settings in
+            settings.inputResolution = size
+        }
+        syncInputResolution()
+        panel.setStatus("Input resolution: up to \(size.description)")
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeOutputResolution size: PixelSize) {
+        updateRenderSettings { settings in
+            settings.outputResolution = size
+        }
+        panel.setStatus("Output resolution: \(size.description)")
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeOutputPlacement placement: OutputPlacement) {
+        updateRenderSettings { settings in
+            settings.outputPlacement = placement
+        }
+        // The overlay ignores clicks, so they go to whatever is under the pointer. Away
+        // from the source that is no longer the spot the picture shows.
+        panel.setStatus(placement == .overSource
+            ? "Placement: over the source"
+            : "Placement: \(placement.rawValue). Clicks still go to what is under the pointer, not to where the picture shows it.")
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeAspectMode mode: AspectMode) {
+        updateRenderSettings { settings in
+            settings.aspectMode = mode
+        }
+        panel.setStatus("Aspect: \(mode.rawValue)")
+    }
+
+    /// Hands the capture stream the input size the render settings now ask for.
+    private func syncInputResolution() {
+        let requested = settingsStore.snapshot().requestedInput
+        guard captureConfiguration.inputResolution != requested else { return }
+        updateCaptureConfiguration { config in
+            config.inputResolution = requested
+        }
     }
 
     func controlPanelDidRequestSettings(_ panel: ControlPanelView) {
@@ -735,13 +889,6 @@ extension MainViewController: ControlPanelViewDelegate {
         presentTransientSheet(GuideViewController())
     }
 
-
-    func controlPanel(_ panel: ControlPanelView, didToggleMatchOutputResolution enabled: Bool) {
-        updateRenderSettings { settings in
-            settings.matchOutputResolution = enabled
-        }
-        panel.setStatus(enabled ? "Match output resolution: On" : "Match output resolution: Off")
-    }
 
     func controlPanel(_ panel: ControlPanelView, didChangeSamplingMode mode: SamplingMode) {
         updateRenderSettings { settings in
@@ -790,6 +937,8 @@ extension MainViewController: ControlPanelViewDelegate {
             let capture = max(self.captureConfiguration.framesPerSecond, 1)
             settings.targetPresentationFPS = enabled ? capture * settings.frameGenerationMode.multiplier : capture
         }
+        profileManager.updateActiveProfile(settings: updated)
+        panel.setProfileEdited(profileManager.isActiveBuiltInEdited)
         panel.refreshOutputTarget(captureFPS: captureConfiguration.framesPerSecond, settings: updated)
         panel.setStatus(outputTargetStatus())
     }
@@ -867,10 +1016,11 @@ extension MainViewController: ControlPanelViewDelegate {
 extension MainViewController: AddProfileViewControllerDelegate {
     func addProfileViewController(_ vc: AddProfileViewController, didCreateProfileWithName name: String) {
         dismiss(vc)
+        // What is on screen now, including changes made to a built-in profile.
         let new = profileManager.createProfile(
             name: name,
-            settings: profileManager.activeProfile.settings,
-            capture: profileManager.activeProfile.capture
+            settings: settingsStore.snapshot(),
+            capture: captureConfiguration
         )
         profileManager.selectProfile(id: new.id)
         controlPanel.setProfiles(profileManager.profiles, activeId: profileManager.activeProfileId)

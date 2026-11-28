@@ -299,7 +299,7 @@ final class PipelineLog: @unchecked Sendable {
           flow lag     Captures between the pair being shown and the pair the flow came from. 0 means exact.
           2x / 3x / 4x These do not enqueue that many frames. They only raise the output refresh target to captureFPS × multiplier, capped by the target FPS. Output runs slightly behind capture, and each output frame samples time t between the two buffered captures around that moment.
 
-        The on-screen SOURCE and CAP counters are the same number. This log reports measured capture fps and output fps separately.
+        On screen, SOURCE counts every picture the source sends and CAP counts the ones kept after repeated pictures are skipped and the capture rate is applied. This log reports measured capture fps and output fps separately.
 
 
         """
@@ -936,7 +936,7 @@ final class PipelineLog: @unchecked Sendable {
         let fg = settings.frameGenerationEnabled
             ? "frame generation ON \(settings.frameGenerationMode.rawValue)  artifactGuard=\(settings.artifactGuard.rawValue)"
             : "frame generation OFF"
-        return "\(fg)  upscale=\(settings.upscalingAlgorithm.rawValue)  scale=\(String(format: "%.2f", settings.outputScale))  matchOutput=\(settings.matchOutputResolution)  sharpness=\(String(format: "%.2f", settings.sharpness))  drs=\(settings.dynamicResolutionEnabled)  configuredCapture=\(captureFPS)fps  target=\(settings.targetPresentationFPS)fps"
+        return "\(fg)  upscale=\(settings.upscalingAlgorithm.rawValue)  resolution=\(settings.manualResolution ? "manual \(settings.inputResolution.description) -> \(settings.outputResolution.description) \(settings.aspectMode.rawValue)" : settings.resolutionMode.rawValue.lowercased())  sharpness=\(String(format: "%.2f", settings.sharpness))  drs=\(settings.dynamicResolutionEnabled)  configuredCapture=\(captureFPS)fps  target=\(settings.targetPresentationFPS)fps"
     }
 
     private static func generationExplanation(settings: RenderSettings, captureFPS: Int) -> String {
@@ -968,6 +968,8 @@ final class PipelineLog: @unchecked Sendable {
             return "display \(id)"
         case .window(let id):
             return "window \(id.map(String.init) ?? "unspecified")"
+        case .picked(let content):
+            return "picked \(content.title)"
         }
     }
 

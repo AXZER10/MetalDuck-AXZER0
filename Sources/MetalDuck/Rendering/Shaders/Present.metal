@@ -6,6 +6,9 @@ struct PresentUniforms {
     float2 texelSize;
     float sharpness;
     float blendFactor;
+    // The part of the picture to show, as a share of it.
+    float2 uvOrigin;
+    float2 uvSize;
 };
 
 struct VertexOut {
@@ -44,7 +47,14 @@ fragment float4 fragmentPresent(
     sampler sourceSampler [[sampler(0)]],
     constant PresentUniforms &uniforms [[buffer(0)]]
 ) {
-    float2 uv = saturate(in.uv);
+    // Past the picture's edge: the bars of a picture fitted into a differently shaped
+    // output. Without this the edge pixels would smear across them. The colour matches
+    // the pass's clear colour (RendererCoordinator.clearColor): the bars on the far side
+    // of the picture are never drawn over, so both bars have to come out the same.
+    if (in.uv.x < 0.0 || in.uv.x > 1.0 || in.uv.y < 0.0 || in.uv.y > 1.0) {
+        return float4(0.06, 0.07, 0.08, 1.0);
+    }
+    float2 uv = uniforms.uvOrigin + saturate(in.uv) * uniforms.uvSize;
 
     float blendFactor = saturate(uniforms.blendFactor);
     float3 centerA = sourceTextureA.sample(sourceSampler, uv).rgb;

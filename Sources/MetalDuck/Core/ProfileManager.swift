@@ -9,8 +9,29 @@ final class ProfileManager {
     private let storageKey = "com.metalduck.profiles"
     private let activeProfileIdKey = "com.metalduck.activeProfileId"
     
+    private let defaults: UserDefaults
+    /// The built-in profiles as shipped, to tell when one has been changed this session.
+    private let builtInDefaults: [Profile]
+
     private(set) var profiles: [Profile] = []
     private(set) var activeProfileId: UUID
+
+    /// True while the active profile is a built-in one whose values were changed. Those
+    /// changes last until the app quits; saving them as a new profile keeps them.
+    var isActiveBuiltInEdited: Bool {
+        let active = activeProfile
+        guard active.isBuiltIn, let shipped = builtInDefaults.first(where: { $0.id == active.id }) else {
+            return false
+        }
+        // The capture's input size is worked out from the settings (`requestedInput`), and
+        // the shipped profiles leave it unset, so it is left out here: the settings already
+        // cover it.
+        var shippedCapture = shipped.capture
+        var activeCapture = active.capture
+        shippedCapture.inputResolution = nil
+        activeCapture.inputResolution = nil
+        return shipped.settings != active.settings || shippedCapture != activeCapture
+    }
     
     var activeProfile: Profile {
         if let found = profiles.first(where: { $0.id == activeProfileId }) {
@@ -30,21 +51,20 @@ final class ProfileManager {
         )
     }
     
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         // Built-in profiles optimized for specific use cases
         
         // Built-in IDs are fixed so the active preset survives relaunches.
 
-        // Games: High capture rate, temporal upscaling, dynamic resolution
+        // Games: High capture rate, dynamic resolution
         // Optimized for real-time game content with fast motion
         let games = Profile(
             id: UUID(uuidString: "6D3A4C1E-0001-4B6E-9C1D-4D7E7A11D001")!,
             name: "Games",
             symbol: "gamecontroller",
             settings: RenderSettings(
-                upscalingAlgorithm: .metalFXTemporal,
-                outputScale: 1.0,
-                matchOutputResolution: true,
+                upscalingAlgorithm: .metalFXSpatial,
                 samplingMode: .linear,
                 sharpness: 0.10,
                 dynamicResolutionEnabled: true,
@@ -66,8 +86,8 @@ final class ProfileManager {
             symbol: "sparkles.tv",
             settings: RenderSettings(
                 upscalingAlgorithm: .metalFXSpatial,
-                outputScale: 1.25,
-                matchOutputResolution: true,
+                // The source as it is: scaling a smaller capture up softens video.
+                resolutionMode: .native,
                 samplingMode: .linear,
                 sharpness: 0.30,
                 dynamicResolutionEnabled: false,
@@ -89,8 +109,8 @@ final class ProfileManager {
             symbol: "play.rectangle",
             settings: RenderSettings(
                 upscalingAlgorithm: .metalFXSpatial,
-                outputScale: 1.15,
-                matchOutputResolution: true,
+                // The source as it is: scaling a smaller capture up softens video.
+                resolutionMode: .native,
                 samplingMode: .linear,
                 sharpness: 0.15,
                 dynamicResolutionEnabled: false,
@@ -104,8 +124,10 @@ final class ProfileManager {
             isBuiltIn: true
         )
         
+        self.builtInDefaults = [games, anime, video]
+
         // Load saved profiles or use defaults
-        if let data = UserDefaults.standard.data(forKey: storageKey),
+        if let data = defaults.data(forKey: storageKey),
            let saved = try? JSONDecoder().decode([Profile].self, from: data) {
             let custom = saved.filter { !$0.isBuiltIn }.map { profile -> Profile in
                 var cleaned = profile
@@ -118,7 +140,7 @@ final class ProfileManager {
         }
         
         // Restore active profile
-        if let idString = UserDefaults.standard.string(forKey: activeProfileIdKey),
+        if let idString = defaults.string(forKey: activeProfileIdKey),
            let id = UUID(uuidString: idString),
            profiles.contains(where: { $0.id == id }) {
             self.activeProfileId = id
@@ -131,7 +153,7 @@ final class ProfileManager {
     func selectProfile(id: UUID) {
         guard profiles.contains(where: { $0.id == id }) else { return }
         activeProfileId = id
-        UserDefaults.standard.set(id.uuidString, forKey: activeProfileIdKey)
+        defaults.set(id.uuidString, forKey: activeProfileIdKey)
     }
     
     /// Creates a new custom profile with the given parameters and saves it.
@@ -170,7 +192,7 @@ final class ProfileManager {
         profiles.remove(at: index)
         if activeProfileId == id {
             activeProfileId = profiles[1].id // Default to Anime
-            UserDefaults.standard.set(activeProfileId.uuidString, forKey: activeProfileIdKey)
+            defaults.set(activeProfileId.uuidString, forKey: activeProfileIdKey)
         }
         saveCustomProfiles()
     }
@@ -191,7 +213,7 @@ final class ProfileManager {
     private func saveCustomProfiles() {
         let custom = profiles.filter { !$0.isBuiltIn }
         if let data = try? JSONEncoder().encode(custom) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+            defaults.set(data, forKey: storageKey)
         }
     }
 }
