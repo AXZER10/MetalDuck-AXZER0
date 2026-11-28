@@ -255,6 +255,8 @@ enum ScalePlan {
         )
     }
 
+    /// Within 1% of `b`, or a pixel for small sizes. Close enough that scaling would only
+    /// soften the picture to gain or lose a few pixels, so the scaler is skipped.
     private static func isNearly(_ a: Int, _ b: Int) -> Bool {
         abs(a - b) <= max(1, Int(Double(b) * 0.01))
     }

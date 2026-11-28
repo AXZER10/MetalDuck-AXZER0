@@ -4,7 +4,7 @@ First off, thank you for considering contributing to MetalDuck! It's people like
 
 ## 🛠 Setup
 
-MetalDuck requires **macOS 15.0+** and **Xcode 16+**.
+MetalDuck requires **macOS 15.2+** and **Xcode 26+** (Swift 6.2 or later).
 
 ```bash
 # Clean and build
@@ -25,10 +25,10 @@ To keep the project maintainable and professional, please follow these guideline
 
 ## 🤝 Pull Requests
 
-1.  **Search**: Check for existing Issues or PRs before starting work.
-2.  **Branch**: Create a feature branch for your changes.
-3.  **Template**: Fill out the provided PR template in detail.
-4.  **Style**: Maintain consistency with the existing Swift style (4 spaces, descriptive naming).
+1. **Search**: Check for existing Issues or PRs before starting work.
+2. **Branch**: Create a feature branch for your changes.
+3. **Template**: Fill out the provided PR template in detail.
+4. **Style**: Maintain consistency with the existing Swift style (4 spaces, descriptive naming).
 
 ## 💬 Community
 

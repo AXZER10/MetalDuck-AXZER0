@@ -23,7 +23,14 @@ final class ProfileManager {
         guard active.isBuiltIn, let shipped = builtInDefaults.first(where: { $0.id == active.id }) else {
             return false
         }
-        return shipped.settings != active.settings || shipped.capture != active.capture
+        // The capture's input size is worked out from the settings (`requestedInput`), and
+        // the shipped profiles leave it unset, so it is left out here: the settings already
+        // cover it.
+        var shippedCapture = shipped.capture
+        var activeCapture = active.capture
+        shippedCapture.inputResolution = nil
+        activeCapture.inputResolution = nil
+        return shipped.settings != active.settings || shippedCapture != activeCapture
     }
     
     var activeProfile: Profile {

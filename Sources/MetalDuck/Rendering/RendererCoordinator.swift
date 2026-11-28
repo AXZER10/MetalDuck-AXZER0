@@ -195,6 +195,9 @@ final class RendererCoordinator: NSObject {
     func start() async throws {
         // Draw the clear colour while the stream spins up, as before.
         startDisplayLink()
+        // The capture service keeps the last session's dynamic scale. Reset it before the
+        // stream opens, or it opens small and is resized again a moment later.
+        captureService.setDynamicInputScale(1.0)
         do {
             try await captureService.start()
         } catch {
@@ -210,7 +213,6 @@ final class RendererCoordinator: NSObject {
             lastDynamicStepTime = CACurrentMediaTime()
         }
         statsLock.withLock { smoothedGPUFrameTime = 0 }
-        captureService.setDynamicInputScale(1.0)
         let settings = settingsStore.snapshot()
         PipelineLog.shared.logSessionRunning(
             settings: settings,
@@ -489,6 +491,9 @@ final class RendererCoordinator: NSObject {
         return (pipelineState, linearSampler, nearestSampler, library)
     }
 
+    /// Reads `Present.metal`, which is bundled as source and compiled at launch (see
+    /// Package.swift). `.copy("Rendering/Shaders")` puts it in a `Shaders` folder in the
+    /// resource bundle; the other places are tried in case the layout differs.
     static func loadPresentShaderSource() throws -> String {
         let resourceLocations: [(name: String, subdirectory: String?)] = [
             ("Present", "Rendering/Shaders"),
@@ -1064,13 +1069,15 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
             return
         }
         let renderPassDescriptor = Self.renderPass(for: drawable)
-        let drawableSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
         targetPresentTime = targetTime
         if running {
-            commandBuffer.addCompletedHandler { [weak self] buffer in
+            // The handler runs on a Metal thread. It only touches `smoothedGPUFrameTime`,
+            // under the stats lock.
+            let owner = UncheckedWeakBox(self)
+            commandBuffer.addCompletedHandler { buffer in
                 let gpuTime = buffer.gpuEndTime - buffer.gpuStartTime
                 PipelineLog.shared.noteGPUTime(milliseconds: gpuTime * 1000)
-                guard let self, gpuTime > 0 else { return }
+                guard let self = owner.value, gpuTime > 0 else { return }
                 self.statsLock.withLock {
                     self.smoothedGPUFrameTime = self.smoothedGPUFrameTime == 0
                         ? gpuTime
@@ -1272,6 +1279,13 @@ private final class RenderThread: @unchecked Sendable {
 /// Hands Metal and Core Animation objects to the render thread. Each is used there only.
 private final class UncheckedBox<Value>: @unchecked Sendable {
     let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+/// A weak reference handed to a Metal completion handler. What the handler reads through
+/// it has to be guarded by a lock.
+private final class UncheckedWeakBox<Value: AnyObject>: @unchecked Sendable {
+    weak var value: Value?
     init(_ value: Value) { self.value = value }
 }
 

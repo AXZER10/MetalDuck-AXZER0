@@ -25,6 +25,9 @@ struct PickedContent: Equatable, @unchecked Sendable {
     let bundleID: String?
     let displayID: CGDirectDisplayID?
 
+    /// SCContentFilter is not Equatable, so two picks are the same when they carry the same
+    /// filter object for the same window or display. A new pick of the same window counts
+    /// as a change, which is what makes the stream switch to its fresh filter.
     static func == (lhs: PickedContent, rhs: PickedContent) -> Bool {
         lhs.filter === rhs.filter && lhs.windowID == rhs.windowID && lhs.displayID == rhs.displayID
     }

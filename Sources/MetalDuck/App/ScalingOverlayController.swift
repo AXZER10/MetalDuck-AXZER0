@@ -52,6 +52,7 @@ final class ScalingOverlayController {
     }
 
     func hide() {
+        lastSourceRect = nil
         outputViewController.setProcessingState(isRunning: false)
         // Simply ordering out is safer than toggling fullscreen during a transition
         outputWindow?.orderOut(nil)
@@ -63,11 +64,15 @@ final class ScalingOverlayController {
     /// changes (see `OverlayPlan.sourceCrop`).
     var onSourceCrop: ((CGRect) -> Void)?
     private var lastSourceCrop = OverlayPlan.wholePicture
+    /// The source's last place on screen, so a change of placement or output size can move
+    /// the overlay at once instead of waiting for the source's picture to change.
+    private var lastSourceRect: CGRect?
 
     /// Places the overlay for a source at `rect` (global points, origin top left).
     func updateFrame(to rect: CGRect, placement: OutputPlacement, output: PixelSize?) {
         // Run on next runloop to allow window constraints to settle if it just appeared
         DispatchQueue.main.async {
+            self.lastSourceRect = rect
             var source = rect
             if let primaryScreen = NSScreen.screens.first {
                 source.origin.y = primaryScreen.frame.height - rect.maxY
@@ -105,6 +110,12 @@ final class ScalingOverlayController {
                 self.onSourceCrop?(plan.sourceCrop)
             }
         }
+    }
+
+    /// Places the overlay again over the source's last place, for new placement settings.
+    func replan(placement: OutputPlacement, output: PixelSize?) {
+        guard let rect = lastSourceRect else { return }
+        updateFrame(to: rect, placement: placement, output: output)
     }
 
     /// The screen showing most of `rect` (Cocoa coordinates).

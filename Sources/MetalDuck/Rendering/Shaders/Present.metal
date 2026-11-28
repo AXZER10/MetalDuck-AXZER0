@@ -48,9 +48,11 @@ fragment float4 fragmentPresent(
     constant PresentUniforms &uniforms [[buffer(0)]]
 ) {
     // Past the picture's edge: the bars of a picture fitted into a differently shaped
-    // output. Without this the edge pixels would smear across them.
+    // output. Without this the edge pixels would smear across them. The colour matches
+    // the pass's clear colour (RendererCoordinator.clearColor): the bars on the far side
+    // of the picture are never drawn over, so both bars have to come out the same.
     if (in.uv.x < 0.0 || in.uv.x > 1.0 || in.uv.y < 0.0 || in.uv.y > 1.0) {
-        return float4(0.0, 0.0, 0.0, 1.0);
+        return float4(0.06, 0.07, 0.08, 1.0);
     }
     float2 uv = uniforms.uvOrigin + saturate(in.uv) * uniforms.uvSize;
 

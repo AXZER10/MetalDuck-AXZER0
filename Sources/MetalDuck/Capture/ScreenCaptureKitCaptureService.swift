@@ -66,7 +66,7 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
         }
         let source = try await resolveSource()
         let filter = source.filter
-        let captureSize = resolveCaptureSize(for: filter)
+        let captureSize = sampleQueue.sync { resolveCaptureSize(for: filter) }
         track(source)
 
         let streamConfiguration = SCStreamConfiguration()
@@ -108,14 +108,16 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
             }
         }
 
-        self.stream = stream
-        self.streamConfiguration = streamConfiguration
-        configuredAspect = CGFloat(captureSize.width) / CGFloat(max(captureSize.height, 1))
-        lastSampleUptime = 0
-        lastAcceptedTimestamp = 0
-        rateTokens = 1
-        lastPictureSamples = []
-        recentPictureChange = []
+        sampleQueue.sync {
+            self.stream = stream
+            self.streamConfiguration = streamConfiguration
+            configuredAspect = CGFloat(captureSize.width) / CGFloat(max(captureSize.height, 1))
+            lastSampleUptime = 0
+            lastAcceptedTimestamp = 0
+            rateTokens = 1
+            lastPictureSamples = []
+            recentPictureChange = []
+        }
         startFollowingWindow()
         PipelineLog.shared.logCaptureStarted(
             target: source.description,
@@ -155,11 +157,14 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
            let configuration = streamConfiguration {
             do {
                 try await stream.updateContentFilter(filter)
-                let size = resolveCaptureSize(for: filter)
-                configuration.width = size.width
-                configuration.height = size.height
+                let size = sampleQueue.sync {
+                    let size = resolveCaptureSize(for: filter)
+                    configuration.width = size.width
+                    configuration.height = size.height
+                    configuredAspect = CGFloat(size.width) / CGFloat(max(size.height, 1))
+                    return size
+                }
                 try await stream.updateConfiguration(configuration)
-                configuredAspect = CGFloat(size.width) / CGFloat(max(size.height, 1))
                 track(Source(
                     filter: filter,
                     windowID: content.windowID,
@@ -185,8 +190,13 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
     }
 
     func reconfigure(configuration: CaptureConfiguration) async throws {
-        let previous = captureConfiguration
-        self.captureConfiguration = configuration
+        // The stream configuration and the sizes it is planned from are also changed on the
+        // sample queue (dynamic resolution, window resizes), so they are only changed there.
+        let previous: CaptureConfiguration = sampleQueue.sync {
+            let previous = captureConfiguration
+            captureConfiguration = configuration
+            return previous
+        }
         guard let stream, let streamConfiguration else { return }
         // The capture rate is applied to each frame as it arrives, so it needs nothing
         // here. Size, cursor and queue depth change on the running stream; only a
@@ -194,14 +204,17 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
         guard previous.inputResolution != configuration.inputResolution ||
               previous.showsCursor != configuration.showsCursor ||
               previous.queueDepth != configuration.queueDepth else { return }
-        let size = plannedStreamSize()
-        streamConfiguration.width = size.width
-        streamConfiguration.height = size.height
-        streamConfiguration.showsCursor = configuration.showsCursor
-        streamConfiguration.queueDepth = min(max(configuration.queueDepth, 3), 8)
+        let size: PixelSize = sampleQueue.sync {
+            let size = plannedStreamSize()
+            streamConfiguration.width = size.width
+            streamConfiguration.height = size.height
+            streamConfiguration.showsCursor = configuration.showsCursor
+            streamConfiguration.queueDepth = min(max(configuration.queueDepth, 3), 8)
+            configuredAspect = CGFloat(size.width) / CGFloat(max(size.height, 1))
+            return size
+        }
         do {
             try await stream.updateConfiguration(streamConfiguration)
-            configuredAspect = CGFloat(size.width) / CGFloat(max(size.height, 1))
             PipelineLog.shared.event("capture", "stream reconfigured without a restart: \(size.width)x\(size.height), cursor \(configuration.showsCursor ? "shown" : "hidden"), queue depth \(streamConfiguration.queueDepth)")
         } catch {
             PipelineLog.shared.event("capture", "could not reconfigure the running stream (\(error.localizedDescription)); restarting it")
@@ -210,6 +223,8 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
         }
     }
 
+    /// Dynamic resolution's share of the planned capture size, per side (0.1 to 1). Only
+    /// Automatic resolution uses it: Native and Manual keep the size they ask for.
     func setDynamicInputScale(_ scale: Double) {
         sampleQueue.async {
             let clamped = min(max(scale, 0.1), 1)
@@ -268,19 +283,26 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
     }
 
     private func resolveSource() async throws -> Source {
-        // A window chosen in the system picker is captured with the picker's own filter.
-        if case .picked(let content) = target, content.windowID != nil, let filter = content.filter {
-            return Source(
-                filter: filter,
-                windowID: content.windowID,
-                processID: content.processID,
-                bundleID: content.bundleID,
-                displayID: nil,
-                description: "picked window \(content.windowID ?? 0) \"\(content.title)\""
-            )
+        let shareableContent = try await SCShareableContent.current
+
+        // A window chosen in the system picker is captured with the picker's own filter,
+        // while it still exists. A filter for a closed window makes the stream fail to
+        // start, so then another window of the same app is looked for, as for any window.
+        if case .picked(let content) = target, let windowID = content.windowID, let filter = content.filter {
+            if shareableContent.windows.contains(where: { $0.windowID == windowID }) {
+                return Source(
+                    filter: filter,
+                    windowID: content.windowID,
+                    processID: content.processID,
+                    bundleID: content.bundleID,
+                    displayID: nil,
+                    description: "picked window \(windowID) \"\(content.title)\""
+                )
+            }
+            PipelineLog.shared.event("capture", "picked window \(windowID) is gone; looking for another window of the same app")
+            trackedBundleID = content.bundleID
         }
 
-        let shareableContent = try await SCShareableContent.current
         let selection = try resolveSelection(in: shareableContent)
         let filter = makeFilter(for: selection, shareableContent: shareableContent)
         switch selection {
@@ -724,22 +746,29 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
         }
     }
 
-    /// Keeps the stream's shape matching the window's, so a window that changes shape
-    /// (entering full screen in the same window, say) is not letterboxed inside the frame.
-    /// `size` is the window's size on screen, in points.
+    /// Keeps the stream matching the window. A window that changes shape (entering full
+    /// screen in the same window, say) would be letterboxed inside the frame, and one that
+    /// changes size would leave Native and Manual capturing at the old size, so Native would
+    /// scale after all. `size` is the window's size on screen, in points.
     private func resizeStreamIfNeeded(for size: CGSize) {
-        guard size.width > 1, size.height > 1, stream != nil else { return }
-        let aspect = size.width / size.height
-        guard configuredAspect > 0, abs(aspect - configuredAspect) / configuredAspect > 0.02 else { return }
+        guard size.width > 1, size.height > 1, stream != nil, configuredAspect > 0 else { return }
+        let native = PixelSize(
+            width: max(1, Int(size.width * sourcePointScale)),
+            height: max(1, Int(size.height * sourcePointScale))
+        )
+        // Within 2% on both sides is the same size: a window's reported frame wobbles by a
+        // point or so, and every resize empties the frame ring.
+        let widthChange = abs(Double(native.width - nativeSize.width)) / Double(max(nativeSize.width, 1))
+        let heightChange = abs(Double(native.height - nativeSize.height)) / Double(max(nativeSize.height, 1))
+        guard widthChange > 0.02 || heightChange > 0.02 else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastResizeUptime > 0.5 else { return }
         lastResizeUptime = now
 
-        nativeSize = PixelSize(
-            width: max(1, Int(size.width * sourcePointScale)),
-            height: max(1, Int(size.height * sourcePointScale))
-        )
-        applyPlannedStreamSize(reason: "window changed shape")
+        let aspect = size.width / size.height
+        let changedShape = abs(aspect - configuredAspect) / configuredAspect > 0.02
+        nativeSize = native
+        applyPlannedStreamSize(reason: changedShape ? "window changed shape" : "window changed size")
     }
 
     private static func describe(_ selection: Selection) -> String {

@@ -415,6 +415,9 @@ final class MainViewController: NSViewController {
 
     private func updateRenderSettings(syncUI: Bool = false, _ mutate: (inout RenderSettings) -> Void) {
         let updated = settingsStore.update(action: mutate)
+        // Frames only re-place the overlay when the source's picture changes, so a paused
+        // video would keep the old placement until playback resumed.
+        overlayController.replan(placement: updated.effectivePlacement, output: updated.requestedOutput)
         profileManager.updateActiveProfile(settings: updated)
         controlPanel.setProfileEdited(profileManager.isActiveBuiltInEdited)
         if syncUI {

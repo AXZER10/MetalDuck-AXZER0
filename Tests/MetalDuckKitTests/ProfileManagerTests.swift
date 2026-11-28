@@ -48,6 +48,23 @@ import Testing
         #expect(!reloaded.isActiveBuiltInEdited)
     }
 
+    /// The view controller derives the capture's input size from the settings and saves it
+    /// into the profile. That alone must not count as an edit.
+    @Test func theDerivedInputSizeDoesNotMarkABuiltInProfileEdited() {
+        let manager = ProfileManager(defaults: freshDefaults())
+        let video = manager.profiles.first { $0.name == "Video" }!
+        manager.selectProfile(id: video.id)
+
+        var capture = video.capture
+        capture.inputResolution = video.settings.requestedInput
+        manager.updateActiveProfile(settings: video.settings, capture: capture)
+        #expect(!manager.isActiveBuiltInEdited)
+
+        capture.showsCursor.toggle()
+        manager.updateActiveProfile(settings: video.settings, capture: capture)
+        #expect(manager.isActiveBuiltInEdited)
+    }
+
     @Test func aSavedTemporalUpscalerLoadsAsSpatial() throws {
         let data = try JSONEncoder().encode(RenderSettings())
         var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
