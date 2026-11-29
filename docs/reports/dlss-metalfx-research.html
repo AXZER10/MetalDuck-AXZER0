@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DLSS on the Mac: research to date and a plan for MetalDuck</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1c1d1f; --quiet: #5d6168; --rule: #e2e3e6;
+    --accent: #b4571a; --accent-soft: #fbefe5; --code-bg: #f2f3f5;
+    --good: #1f7a4d; --warn: #9a6b00; --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181a; --panel: #1f2023; --ink: #e9eaec; --quiet: #a3a7ae; --rule: #33353a;
+      --accent: #f0a165; --accent-soft: #33261c; --code-bg: #26282c;
+      --good: #6fcf97; --warn: #e5b94e; --bad: #f28b82;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  main { max-width: 940px; margin: 0 auto; padding: 48px 24px 96px; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 23px; margin: 56px 0 12px; padding-top: 20px; border-top: 1px solid var(--rule); }
+  h3 { font-size: 17px; margin: 28px 0 8px; }
+  p, li { max-width: 76ch; }
+  .meta { color: var(--quiet); font-size: 14px; margin: 0 0 28px; }
+  a { color: var(--accent); }
+  code { font: 13.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 24px; font-size: 14.5px; }
+  th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--rule); }
+  th { font-size: 12.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--quiet); font-weight: 600; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .id { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent); white-space: nowrap; }
+  .callout { background: var(--accent-soft); border-left: 3px solid var(--accent); padding: 12px 16px; border-radius: 0 8px 8px 0; margin: 16px 0 24px; }
+  .callout p { margin: 0; } .callout p + p { margin-top: 8px; }
+  .yes { color: var(--good); font-weight: 600; } .maybe { color: var(--warn); font-weight: 600; } .no { color: var(--bad); font-weight: 600; }
+  .toc { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 22px; margin: 24px 0; }
+  .toc ol { margin: 0; padding-left: 20px; columns: 2; column-gap: 32px; font-size: 14.5px; }
+  .pipe { display: flex; flex-wrap: wrap; gap: 6px; align-items: stretch; margin: 14px 0 22px; }
+  .pipe div { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 8px 12px; font-size: 13.5px; line-height: 1.35; flex: 1 1 120px; }
+  .pipe div b { display: block; }
+  .pipe div.new { border-color: var(--accent); background: var(--accent-soft); }
+  .pipe span { align-self: center; color: var(--quiet); }
+  .src { font-size: 14px; }
+  .src li { margin-bottom: 4px; }
+  @media (max-width: 640px) { .toc ol { columns: 1; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>DLSS on the Mac: research to date and a plan for MetalDuck</h1>
+<p class="meta">Written 28 November 2026 against commit <code>f335869</code> (1.4.0, unreleased). Research is from public sources read on that day; nothing here was built or measured on this machine yet.</p>
+
+<div class="callout">
+  <p><strong>Short answer.</strong> "DLSS to MetalFX" translation exists and works for DLSS 2 and 3, but it lives inside the game's process and cannot be used by a screen-capture app. It also has no DLSS 5 path, because MetalFX has nothing equivalent to map it to.</p>
+  <p>DLSS 5 can still reach MetalDuck by a different route: <a href="https://github.com/iamwavecut/MLX-DLSS">MLX-DLSS</a>, an Apache-2.0 Swift package that runs NVIDIA's actual DLSS 5 network on Apple Silicon from model files the user prepares. DLSS 5 needs only colour and motion vectors, which MetalDuck already has. The limit is speed: about 73 ms per 1080p frame on an M2 Max, so it is real-time only at roughly 0.6 megapixels or less.</p>
+  <p>Recommended: a measurement spike first (<a href="#plan">phase 0</a>), then DLSS 5 as an optional, off-by-default stage at a reduced capture size. There is one decision for you before any code: <a href="#legal">whether to ship a feature that depends on reverse-engineered NVIDIA models</a>.</p>
+</div>
+
+<div class="toc">
+<ol>
+  <li><a href="#two">Two different things called "DLSS on Mac"</a></li>
+  <li><a href="#dlss5">What DLSS 5 is</a></li>
+  <li><a href="#translation">Translation work: DLSS calls to MetalFX</a></li>
+  <li><a href="#ports">Port work: NVIDIA's networks on Metal</a></li>
+  <li><a href="#versions">Every DLSS version against MetalDuck</a></li>
+  <li><a href="#fit">Why DLSS 5 fits this app, and where it does not</a></li>
+  <li><a href="#speed">Speed: what is real-time</a></li>
+  <li><a href="#legal">Licensing: a decision for you</a></li>
+  <li><a href="#plan">Implementation plan</a></li>
+  <li><a href="#open">Open questions</a></li>
+  <li><a href="#sources">Sources</a></li>
+</ol>
+</div>
+
+<h2 id="two">1. Two different things called "DLSS on Mac"</h2>
+
+<p>Most of the confusion in the coverage comes from mixing these two.</p>
+
+<div class="scroll">
+<table>
+  <tr><th style="width:16%"></th><th>A. Translation</th><th>B. Port</th></tr>
+  <tr><td><strong>What runs</strong></td><td>Apple's MetalFX. No NVIDIA model is involved. A stand-in <code>nvngx.dll</code> answers the game's DLSS calls and forwards the buffers to MetalFX.</td><td>NVIDIA's own network, re-implemented in Metal/MLX, with weights taken from the user's copy of the NVIDIA library.</td></tr>
+  <tr><td><strong>Where it lives</strong></td><td>Inside the Windows game's process, under Wine: D3DMetal (Game Porting Toolkit), DXMT, or a Vulkan layer.</td><td>Any Mac process. It takes images or video frames.</td></tr>
+  <tr><td><strong>Inputs</strong></td><td>The game's colour, depth, motion vectors and jitter.</td><td>Colour and motion vectors. For plain video the motion comes from optical flow.</td></tr>
+  <tr><td><strong>Covers</strong></td><td>DLSS Super Resolution and, in GPTK 4, Frame Generation.</td><td>DLSS 5 neural rendering, DLSS Frame Generation, DLSS SR (preset K), RTX Video Super Resolution.</td></tr>
+  <tr><td><strong>DLSS 5</strong></td><td class="no">No</td><td class="yes">Yes</td></tr>
+  <tr><td><strong>Usable by MetalDuck</strong></td><td class="no">Not directly</td><td class="yes">Yes, as a library</td></tr>
+</table>
+</div>
+
+<p>MetalDuck captures a window with ScreenCaptureKit and works on the finished picture. It is never inside the game, so it never sees a DLSS call to translate. Route A matters to this app only as background, as a source of one experiment (<a href="#plan">phase 5</a>), and as something users may run underneath MetalDuck.</p>
+
+<h2 id="dlss5">2. What DLSS 5 is</h2>
+
+<p>DLSS 5 is not an upscaler or a frame generator. NVIDIA calls it "3D-guided neural rendering": a network that runs as the last stage of the pipeline and rewrites lighting and material detail in the finished frame.</p>
+
+<ul>
+  <li><strong>Timeline.</strong> Announced 16 March 2026 at GTC. Shipped in early September 2026 with NBA 2K27 (NVIDIA's article is dated 1 September; press reports give 3 September). An October update added a smaller network about twice as fast, and Hogwarts Legacy.</li>
+  <li><strong>Inputs.</strong> NVIDIA states the model "takes a frame's color and motion vectors as input". Depth is not listed. One frame in, one frame out.</li>
+  <li><strong>Controls.</strong> Model selection, Structure Intensity (fine detail), Tone Intensity (broad colour; zero returns the rendered colours), and masks to exclude regions.</li>
+  <li><strong>Colour.</strong> A War Thunder developer interview says it works in sRGB, not linear HDR.</li>
+  <li><strong>Hardware.</strong> RTX 50 series only, officially. Community tools report the feature fails to create on RTX 20 to 40.</li>
+  <li><strong>Integration.</strong> Through Streamline and an Unreal Engine 5 plugin. NVIDIA's developer blog links only a notify-me sign-up for the SDK; I found no public download.</li>
+  <li><strong>Cost.</strong> NVIDIA gives no standalone frame-time figure. Third-party guides say 50 to 60% of frame rate; I could not confirm that against a primary source.</li>
+</ul>
+
+<p>Two community Windows tools matter here because they solve MetalDuck's exact problem, which is feeding DLSS 5 without a game's cooperation:</p>
+
+<ul>
+  <li><a href="https://github.com/NIGos/dlss5-bridge">dlss5-bridge</a> (MIT) has a mode for games with no DLSS. It builds the request from ReShade depth and motion vectors from the driver's optical flow engine. Its own README says of this mode: "text softens and dense foliage smears. It is an option, not a default."</li>
+  <li><a href="https://github.com/jlrouzies-fr/DLSS5-Feeder">DLSS5-Feeder</a> feeds a "synthetic DLAA contract": the back buffer as colour, estimated motion vectors, depth, no jitter, render size equal to output size. It lists a dozen older games as working.</li>
+</ul>
+
+<p>Both show that DLSS 5 produces usable output from estimated motion. Both also show the cost: estimated motion is the main source of artifacts.</p>
+
+<h2 id="translation">3. Translation work: DLSS calls to MetalFX</h2>
+
+<div class="scroll">
+<table>
+  <tr><th style="width:19%">Project</th><th style="width:15%">Covers</th><th>What it maps</th><th style="width:24%">Status</th></tr>
+  <tr>
+    <td><strong>Game Porting Toolkit 3 and 4</strong> (Apple, D3DMetal)</td>
+    <td>D3D12 games</td>
+    <td>DLSS Super Resolution to the MetalFX temporal scaler (since GPTK 3). In GPTK 4, DLSS Frame Generation to MetalFX frame interpolation. D3DMetal supplies depth and motion from the D3D12 pipeline.</td>
+    <td>Shipping. The mapping detail is from a third-party binary analysis, not Apple's notes. That analysis says the DLSS 4 transformer is "not yet present in the shim" and does not mention ray reconstruction.</td>
+  </tr>
+  <tr>
+    <td><strong>DXMT</strong> (3Shain), "NVEXT"</td>
+    <td>D3D11 and D3D10 games</td>
+    <td>Its own <code>nvngx.dll</code> and <code>nvapi64.dll</code>. DLSS Super Resolution to the MetalFX temporal scaler, Apple Silicon only. Enabled with <code>DXMT_ENABLE_NVEXT=1</code>.</td>
+    <td>In releases since v0.60. Latest is v0.80. Super Resolution only: no frame generation, no ray reconstruction. A fix for games that pass buffers as <code>void *</code> (PR #235) merged on 16 October 2026, after v0.80.</td>
+  </tr>
+  <tr>
+    <td><strong>CrossOver 26</strong></td>
+    <td>Both of the above</td>
+    <td>A per-bottle "DLSS (MetalFX)" switch for D3DMetal and DXMT bottles. It acts only when DLSS is also on in the game.</td>
+    <td>Shipping. Bundles DXMT 0.80, so it lacks the PR #235 fix.</td>
+  </tr>
+  <tr>
+    <td><strong>vk-ngx-metalfx</strong> (nivogli)</td>
+    <td>Vulkan games</td>
+    <td>A Vulkan layer that reports an NVIDIA GPU, an NGX stand-in, and a draft Mesa KosmicKrisp change that encodes an <code>MTL4FXTemporalScaler</code>.</td>
+    <td>Experimental. Two commits, tested on one game (Enshrouded), depends on an unmerged Mesa change.</td>
+  </tr>
+</table>
+</div>
+
+<h3>What the translation layers teach</h3>
+<ul>
+  <li><strong>The DLSS version barely matters to them.</strong> They implement the NGX call contract and substitute MetalFX. A game asking for DLSS 2, 3 or 4 Super Resolution gets the same MetalFX temporal scaler. Quality is MetalFX's, not DLSS's.</li>
+  <li><strong>They need engine data.</strong> Depth, motion vectors and sub-pixel jitter all come from the game. The DXMT changelog has a fix specifically for Unreal's dilated motion vectors, which shows how sensitive the scaler is to those inputs.</li>
+  <li><strong>None can do DLSS 5.</strong> MetalFX offers spatial and temporal scaling, a denoising scaler and frame interpolation. Nothing in it rewrites lighting, so there is no target to map DLSS 5 onto.</li>
+  <li><strong>MetalFX is moving.</strong> Apple's WWDC26 Metal guide describes a redesigned temporal upscaler that uses the Neural Engine and the GPU neural accelerators on M5 Pro and M5 Max. It still requires the same engine inputs.</li>
+</ul>
+
+<h2 id="ports">4. Port work: NVIDIA's networks on Metal</h2>
+
+<h3>MLX-DLSS (iamwavecut)</h3>
+<p>This is the project that makes DLSS 5 in MetalDuck possible. I read its README, package manifest and four of its docs directly. I have not built or run it.</p>
+
+<div class="scroll">
+<table>
+  <tr><th style="width:22%">Component</th><th style="width:26%">Source library</th><th>Notes</th></tr>
+  <tr><td><strong>DLSS 5 neural rendering</strong></td><td><code>nvngx_dlssnr.dll</code> 310.8.0.0 (HT network, 71 blocks) and 310.9.16.0 (adds the small FP8 network, 31 blocks)</td><td>0.004 to 0.005 mean absolute error against NVIDIA's output on 1152 to 1408 px renders, for HT. The small network has no parity measurement yet. Network extent must be at least 320×320 and a multiple of 64.</td></tr>
+  <tr><td><strong>DLSS Frame Generation</strong></td><td><code>nvngx_dlssg.dll</code> 310.8.0 and 310.9.16, or <code>libnvidia-ngx-dlssg.so</code> 310.7.0</td><td>59.9 dB PSNR against NVIDIA's output, maximum difference 3/255. Multi-frame is the same network evaluated at phases k/N. For plain video it runs with zero motion vectors and flat depth and estimates flow itself.</td></tr>
+  <tr><td><strong>DLSS Super Resolution</strong></td><td><code>libnvidia-ngx-dlss.so</code> 310.7.0, preset K, LDR, 2× only</td><td>Experimental. Preparing the model needs a one-time capture on an NVIDIA GPU with CUDA; it cannot be extracted on a Mac.</td></tr>
+  <tr><td><strong>RTX Video Super Resolution</strong></td><td><code>libnvidia-ngx-vsr.so</code> 1.8.2, one mode, 2× only</td><td>Per-frame, no motion needed, RGB8 in and out. Within 2/255 of NVIDIA's output. Extractable on a Mac.</td></tr>
+</table>
+</div>
+
+<ul>
+  <li><strong>Packaging.</strong> A Swift package (<code>swift-tools-version: 6.2</code>, same as MetalDuck) with libraries <code>DLSSCore</code>, <code>DLSSMLX</code>, <code>DLSSCoreML</code> and <code>DLSSMedia</code>. It pins <code>mlx-swift</code> to exactly 0.33.0. The tensor APIs support macOS 14; the native media pipeline needs macOS 26.</li>
+  <li><strong>Frame loop API.</strong> <code>MLXVideoFrame</code> imports IOSurface-backed pixel buffers and <code>renderVideoFrame</code> keeps temporal history without a float copy on the CPU. That matches how MetalDuck already hands frames to Vision.</li>
+  <li><strong>Motion.</strong> The temporal backend takes colour, motion and depth tensors. The recovery notes say this DLL "binds no depth guide", so depth can be flat. For video, its own pipeline uses VideoToolbox or Vision optical flow.</li>
+  <li><strong>Weights.</strong> Not included and not downloaded. The user runs a Python tool (<code>mlxdlss-weights</code>) on their own NVIDIA files to produce <code>.dlssmodel</code> and <code>.safetensors</code> packages.</li>
+  <li><strong>Activity.</strong> Last changelog entry 23 November 2026. Source is Apache 2.0.</li>
+  <li><strong>Its own caution.</strong> "This is an experimental port, not a game integration or an NVIDIA product."</li>
+</ul>
+
+<h3>The "DLSS 5 on Apple Silicon at 2 FPS" reports</h3>
+<p>Press coverage from 14 September 2026 describes MLX-DLSS's author and a second developer (@Mappsnet7) bridging the Metal port into Windows games with ReShade and Game Porting Toolkit 4.0 beta 2. The figures quoted are 2.32 fps at 1440p and 21.96 fps at 960×600 on an M5 Pro. I could only find these in a secondary roundup that links no primary source, so treat them as unverified. They are in the same range as MLX-DLSS's own measurements in <a href="#speed">section 7</a>.</p>
+
+<h2 id="versions">5. Every DLSS version against MetalDuck</h2>
+
+<div class="scroll">
+<table>
+  <tr><th style="width:17%">Version</th><th style="width:22%">What it added</th><th style="width:22%">Translated to MetalFX?</th><th>For MetalDuck</th></tr>
+  <tr><td><strong>DLSS 1</strong> (2019)</td><td>Per-game learned upscaling</td><td>Not relevant; superseded</td><td class="yes">Already covered by MetalFX Spatial in the app.</td></tr>
+  <tr><td><strong>DLSS 2</strong> (2020)</td><td>Temporal super resolution from depth, motion and jitter</td><td>Yes: GPTK 3+, DXMT 0.60+</td><td><span class="no">Not possible properly.</span> A capture has no jitter, so there are no extra samples to reconstruct from. The app removed its "MetalFX Temporal" option in 1.4 for this reason; that decision stands.</td></tr>
+  <tr><td><strong>DLSS 3</strong> (2022)</td><td>Frame Generation</td><td>Yes in GPTK 4 (D3D12). Not in DXMT.</td><td><span class="yes">Two routes.</span> The DLSS FG network through MLX-DLSS (<a href="#plan">phase 3</a>), or MetalFX frame interpolation fed with the app's own flow (<a href="#plan">phase 5</a>, an experiment).</td></tr>
+  <tr><td><strong>DLSS 3.5</strong> (2023)</td><td>Ray Reconstruction (denoising)</td><td>No mapping found. MetalFX has a denoising scaler, but no layer I found uses it.</td><td class="no">Not applicable. It needs the renderer's noisy ray-traced buffers.</td></tr>
+  <tr><td><strong>DLSS 4</strong> (2025)</td><td>Transformer models, Multi Frame Generation to 4×</td><td>Same contract as DLSS 2 and 3, so games get MetalFX regardless</td><td><span class="maybe">Partly.</span> Multi-frame comes with the FG network. The transformer SR (preset K) exists in MLX-DLSS but its model cannot be prepared without an NVIDIA GPU.</td></tr>
+  <tr><td><strong>DLSS 4.5</strong> (2026)</td><td>Second-generation transformer, 6× and Dynamic Multi Frame Generation</td><td>No specific work found</td><td><span class="yes">One idea worth taking, with no NVIDIA code:</span> a dynamic multiplier that picks 2× to 4× per moment to hit the display's refresh rate.</td></tr>
+  <tr><td><strong>DLSS 5</strong> (2026)</td><td>Neural rendering of lighting and materials</td><td class="no">No, and no MetalFX target exists</td><td><span class="yes">Yes, through MLX-DLSS</span>, at reduced resolution. Phases 0 to 2.</td></tr>
+  <tr><td><strong>RTX VSR</strong> (not DLSS)</td><td>2× upscaling made for compressed video</td><td>n/a</td><td><span class="yes">A good fit</span> for the Video and Anime profiles: per-frame, no motion needed. Phase 4.</td></tr>
+</table>
+</div>
+
+<h2 id="fit">6. Why DLSS 5 fits this app, and where it does not</h2>
+
+<h3>What fits</h3>
+<ul>
+  <li><strong>Inputs match.</strong> DLSS 5 wants colour and motion vectors. MetalDuck has the captured frame and already computes forward and backward optical flow for every frame pair in <code>VisionFlowProvider</code>. No depth or jitter is needed.</li>
+  <li><strong>Colour matches.</strong> The capture is 8-bit BGRA, already sRGB-encoded, which is the space DLSS 5 works in.</li>
+  <li><strong>It is a post-process by design.</strong> NVIDIA positions it as the final stage, one frame in and one out. That is the same shape as a stage in <code>RendererCoordinator</code>.</li>
+  <li><strong>The surfaces match.</strong> MLX-DLSS imports IOSurface-backed buffers, and the app's flow frames already live in IOSurfaces.</li>
+  <li><strong>Shot changes are already detected.</strong> <code>startsNewShot</code> gives the reset signal the temporal history needs.</li>
+</ul>
+
+<h3>What does not</h3>
+<ul>
+  <li><strong>Speed.</strong> See the next section. This is the main constraint.</li>
+  <li><strong>It runs over everything in the picture.</strong> In a game, DLSS 5 runs before the HUD is drawn. In a capture, the HUD, subtitles and text are part of the frame and the network will alter them. The model accepts a control mask, but the app would have to build one.</li>
+  <li><strong>It was trained on game renders.</strong> Behaviour on film, anime or desktop content is unknown. This is likely a Games-profile feature only.</li>
+  <li><strong>Estimated motion.</strong> The Windows feeder tools report softening and smearing from estimated vectors. The app's flow is computed at 800 px on the long side and misses small fast objects.</li>
+  <li><strong>Latency.</strong> The network's time is added to the delay the app already has (about one capture interval plus 25 ms).</li>
+  <li><strong>Memory.</strong> MLX-DLSS reports a 2.6 GB peak for the small network at 1080p, 3.9 GB for HT. Smaller frames need less, but this is far above what the app uses today.</li>
+</ul>
+
+<h2 id="speed">7. Speed: what is real-time</h2>
+
+<p>These are MLX-DLSS's published figures for an M2 Max with a 38-core GPU. Your machine is an M5 Pro with 24 GB; no first-party M5 figures exist, which is why phase 0 is a measurement.</p>
+
+<h3>DLSS 5 neural rendering, network only, warm</h3>
+<div class="scroll">
+<table>
+  <tr><th>Network extent</th><th>HT network</th><th>Small network</th><th>Small, frames per second</th></tr>
+  <tr><td>768×1024 (0.79 MP)</td><td class="num">52.6 ms</td><td class="num">27.5 ms</td><td class="num">36</td></tr>
+  <tr><td>1088×1920 (2.09 MP)</td><td class="num">134.0 ms</td><td class="num">72.8 ms</td><td class="num">14</td></tr>
+</table>
+</div>
+<p>End to end on video, including decode, motion and encode: 9.9 to 10.2 input frames per second at 1080p with the small network, and 18.4 to 20.1 at 512×384.</p>
+
+<p>Both small-network measurements work out to about 35 ms per megapixel. Extrapolating linearly (my estimate, not a measurement, and small sizes may not scale this cleanly):</p>
+
+<div class="scroll">
+<table>
+  <tr><th>Capture size</th><th>Megapixels</th><th>Estimated network time (small, M2 Max)</th><th>Fits a 30 fps source (33 ms)?</th><th>Fits a 24 fps source (41.7 ms)?</th></tr>
+  <tr><td>640×384</td><td class="num">0.25</td><td class="num">about 9 ms</td><td class="yes">Yes</td><td class="yes">Yes</td></tr>
+  <tr><td>1024×576</td><td class="num">0.59</td><td class="num">about 21 ms</td><td class="yes">Yes</td><td class="yes">Yes</td></tr>
+  <tr><td>1280×704</td><td class="num">0.90</td><td class="num">about 32 ms</td><td class="maybe">No headroom</td><td class="yes">Yes</td></tr>
+  <tr><td>1920×1088</td><td class="num">2.09</td><td class="num">72.8 ms (measured)</td><td class="no">No</td><td class="no">No</td></tr>
+</table>
+</div>
+
+<p>So the practical design is: capture at about 1024×576, run DLSS 5 there, generate frames at that size, and let MetalFX Spatial scale the result to the display. A 60 fps source is out of reach at any useful size.</p>
+
+<h3>DLSS Frame Generation, whole batch, M2 Max</h3>
+<div class="scroll">
+<table>
+  <tr><th>Extent</th><th>Factor</th><th>Time for one pair</th><th>Verdict for a 30 fps source</th></tr>
+  <tr><td>960×540</td><td>2×</td><td class="num">6.0 to 6.7 ms</td><td class="yes">Comfortable</td></tr>
+  <tr><td>1920×1080</td><td>2×</td><td class="num">21.2 to 21.5 ms</td><td class="yes">Fits</td></tr>
+  <tr><td>1920×1080</td><td>4×</td><td class="num">50.2 to 55.2 ms</td><td class="no">Too slow</td></tr>
+</table>
+</div>
+<p>For comparison, the app's current Vision flow takes about 20 ms per pair on an M1 Pro. The DLSS FG network is a credible alternative engine at 1080p 2× and at 540p for any factor. On withheld real frames it scored 27 to 39 dB PSNR depending on the clip.</p>
+
+<h2 id="legal">8. Licensing: a decision for you</h2>
+
+<p>I am not giving legal advice here; these are the facts I found.</p>
+<ul>
+  <li>MLX-DLSS's source is Apache 2.0, which is compatible with MetalDuck's MIT licence.</li>
+  <li>The networks' weights are NVIDIA's. MLX-DLSS states that extracted models "retain the vendor's terms and must not be redistributed". MetalDuck could never bundle or download them.</li>
+  <li>MLX-DLSS's own <code>PUBLICATION.md</code> says NVIDIA's SDK terms restrict reverse engineering, decompilation and disassembly, and lists the extraction tools and recovered constants as items that need a lawyer's decision. It cites the EU interoperability exception as a possible basis and does not claim it applies.</li>
+  <li>"DLSS" and "RTX" are NVIDIA trademarks. NVIDIA supports DLSS 5 only on RTX 50 hardware.</li>
+</ul>
+
+<p>If you go ahead, the lower-exposure shape is: the feature is off by default; the user points the app at model files they prepared themselves; MetalDuck ships no extraction tool and no NVIDIA data; the dependency sits in a separate optional target so the default build does not contain it; and the UI says plainly that it runs a third-party port and is not an NVIDIA product. The plan below assumes that shape.</p>
+
+<h2 id="plan">9. Implementation plan</h2>
+
+<p>The pipeline with the new stages marked:</p>
+<div class="pipe">
+  <div><b>Capture</b>ScreenCaptureKit, at a neural pixel budget</div><span>→</span>
+  <div><b>Flow</b>Vision, as today</div><span>→</span>
+  <div class="new"><b>DLSS 5</b>colour + flow, off the render thread</div><span>→</span>
+  <div class="new"><b>Frame generation</b>today's engine, or DLSS FG</div><span>→</span>
+  <div class="new"><b>Upscale</b>MetalFX Spatial, or RTX VSR 2×</div><span>→</span>
+  <div><b>Present</b></div>
+</div>
+<p>DLSS 5 goes before frame generation so it runs once per captured frame, not once per displayed frame.</p>
+
+<div class="scroll">
+<table>
+  <tr><th style="width:7%">Phase</th><th style="width:25%">What</th><th>Detail</th><th style="width:9%">Size</th></tr>
+  <tr>
+    <td class="id">0</td>
+    <td><strong>Measure before building</strong></td>
+    <td>Outside the app. Build MLX-DLSS, prepare the small-network model and the FG weights from your own NVIDIA files, and time them on the M5 Pro at 640×384, 1024×576 and 1280×704. Look at the output on a game, a film clip and anime, with text on screen. <strong>Go if</strong> the small network runs in 25 ms or less at a size you find acceptable, and the picture is an improvement. Also settle the licensing decision here.</td>
+    <td>Small</td>
+  </tr>
+  <tr>
+    <td class="id">1</td>
+    <td><strong>A seam for an enhancer</strong></td>
+    <td>No new dependency. Add a <code>FrameEnhancer</code> protocol and a slot for it in <code>RendererCoordinator</code>, between <code>stageCurrentFrameTexture</code> and frame generation. Add an <code>enhancement</code> setting to <code>RenderSettings</code> (decoded with <code>decodeIfPresent</code>, default off, as the newer keys are). Add a neural pixel budget to <code>ScalePlan</code> next to the 1920×1080 one. Add enhancer timing to <code>PipelineLog</code> and the Monitor.</td>
+    <td>Medium</td>
+  </tr>
+  <tr>
+    <td class="id">2</td>
+    <td><strong>DLSS 5 neural rendering</strong></td>
+    <td>
+      A new optional target that depends on MLX-DLSS's <code>DLSSCore</code> and <code>DLSSMLX</code>; the default build leaves it out.
+      <ul>
+        <li>Model on <code>VisionFlowProvider</code>: an asynchronous worker keyed by capture id, so the render loop never waits on it.</li>
+        <li>Inputs: the staged frame's IOSurface as colour, the backward flow field converted to normalised history offsets as motion, flat depth.</li>
+        <li>Reset history on <code>startsNewShot</code> and on any capture reconfiguration.</li>
+        <li>If a frame's result is late, show the unenhanced frame. Never stall.</li>
+        <li>Settings: a Models pane for the file path, a Small/HT switch, and intensity, detail and colour sliders. Path stored per machine, not per profile.</li>
+        <li>Stretch the presentation delay by the measured network time, the same way the flow time is handled now.</li>
+      </ul>
+    </td>
+    <td>Large</td>
+  </tr>
+  <tr>
+    <td class="id">3</td>
+    <td><strong>DLSS Frame Generation as a second engine</strong></td>
+    <td>A choice of engine beside the current one, which stays the default. Offer 2× up to 1080p and 3× or 4× only at smaller sizes, from the timings in section 7. The artifact guard and shot detection apply to both engines. Compare the two on the app's existing offline PSNR check before exposing it.</td>
+    <td>Medium</td>
+  </tr>
+  <tr>
+    <td class="id">4</td>
+    <td><strong>RTX VSR 2× as an upscaler</strong></td>
+    <td>A third case in <code>UpscalingAlgorithm</code>, fixed at 2×, with MetalFX Spatial covering any remaining scale. Needs timing in phase 0 first; I found no speed figures for it. DLSS SR preset K is left out: its model cannot be prepared on a Mac.</td>
+    <td>Medium</td>
+  </tr>
+  <tr>
+    <td class="id">5</td>
+    <td><strong>MetalFX-only work, no NVIDIA code</strong></td>
+    <td>
+      Independent of everything above, and usable even if the answer to the licensing question is no.
+      <ul>
+        <li><strong>Dynamic multiplier</strong>, after DLSS 4.5: choose the generation factor per moment from the source rate and the display's refresh.</li>
+        <li><strong>MetalFX frame interpolation experiment</strong>: feed <code>MTLFXFrameInterpolator</code> (macOS 15+) the app's flow as motion and a flat depth, and compare it with the current shader. It may well lose, since it expects real depth; this is a one-day test.</li>
+      </ul>
+    </td>
+    <td>Small to medium</td>
+  </tr>
+  <tr>
+    <td class="id">6</td>
+    <td><strong>Build, docs, release</strong></td>
+    <td>MLX needs its <code>mlx.metallib</code> placed beside the binary, so <code>scripts/create_release.sh</code> and CI change, and the app grows. Today the app builds without the Metal Toolchain; the neural build will not. Document how users prepare models, the supported library versions, and the wording from section 8.</td>
+    <td>Medium</td>
+  </tr>
+</table>
+</div>
+
+<h3>Order</h3>
+<p>Phase 0 decides whether phases 2 to 4 happen at all. Phase 1 and phase 5 are worth doing either way: phase 1 is a small refactor, and phase 5 needs nothing from NVIDIA. Within the DLSS work, phase 2 is the priority you asked for; 3 and 4 reuse its plumbing.</p>
+
+<h3>Running under a translated game</h3>
+<p>Users can already run a Windows game in CrossOver with DLSS mapped to MetalFX and put MetalDuck on top. That combination needs no code. The Guide should say to turn the game's own frame generation off when MetalDuck's is on, since interpolating interpolated frames compounds artifacts and delay.</p>
+
+<h2 id="open">10. Open questions</h2>
+<ul>
+  <li>How fast the small network runs on the M5 Pro, and whether MLX 0.33's use of the GPU neural accelerators helps. MLX-DLSS ships a benchmark script for this; no results are published.</li>
+  <li>What DLSS 5 does to non-game content and to on-screen text.</li>
+  <li>Whether the app's 800 px flow is good enough as motion input, or whether flow needs to run at capture size for this.</li>
+  <li>How fast RTX VSR is on Apple Silicon.</li>
+  <li>How stable MLX-DLSS's Swift API is. It is a young project that pins an exact MLX version; MetalDuck should pin an exact commit.</li>
+  <li>Whether NVIDIA's later DLSS 5 model updates stay extractable. Each new library build needs support added upstream.</li>
+</ul>
+
+<h2 id="sources">11. Sources</h2>
+<p>Read directly unless marked. "Secondary" means a roundup or analysis I could not check against a primary source.</p>
+<ul class="src">
+  <li>NVIDIA, <a href="https://www.nvidia.com/en-us/geforce/news/dlss-5-3d-guided-neural-rendering/">DLSS 5: Neural Rendering Brings Lifelike Lighting to NBA 2K27</a> (1 September 2026)</li>
+  <li>NVIDIA Developer, <a href="https://developer.nvidia.com/blog/whats-new-for-game-developers-dlss-5-with-3d-guided-neural-rendering-nvidia-ace-updates-and-new-rtx-kit-capabilities/">What's New for Game Developers: DLSS 5</a> (22 September 2026)</li>
+  <li>NVIDIA, <a href="https://www.nvidia.com/en-us/geforce/news/war-thunder-dlss-5-3d-guided-neural-rendering-developer-interview/">How Gaijin Integrated and Tuned DLSS 5 for War Thunder</a> (search summary only)</li>
+  <li>NVIDIA, <a href="https://www.nvidia.com/en-us/geforce/news/dlss-4-5-dynamic-multi-frame-gen-6x-2nd-gen-transformer-super-res/">DLSS 4.5</a> (search summary only)</li>
+  <li><a href="https://github.com/iamwavecut/MLX-DLSS">iamwavecut/MLX-DLSS</a>: README, <code>Package.swift</code>, <code>PUBLICATION.md</code>, <code>docs/embedding.md</code>, <code>docs/frame-generation.md</code>, <code>docs/super-resolution.md</code>, <code>docs/recovery-notes.md</code></li>
+  <li><a href="https://github.com/3Shain/dxmt">3Shain/dxmt</a>: README, <a href="https://github.com/3Shain/dxmt/wiki/Vendor-Extensions">Vendor Extensions wiki</a>, releases, <a href="https://github.com/3Shain/dxmt/pull/235">PR #235</a></li>
+  <li><a href="https://github.com/nivogli/vk-ngx-metalfx">nivogli/vk-ngx-metalfx</a></li>
+  <li><a href="https://github.com/NIGos/dlss5-bridge">NIGos/dlss5-bridge</a> and <a href="https://github.com/jlrouzies-fr/DLSS5-Feeder">jlrouzies-fr/DLSS5-Feeder</a> (the second read in part)</li>
+  <li>Apple, <a href="https://github.com/apple/game-porting-toolkit/blob/main/game-porting-skills/skills/using-metalfx-frame-interpolation/SKILL.md">game-porting-toolkit: using-metalfx-frame-interpolation</a></li>
+  <li>Apple, <a href="https://developer.apple.com/wwdc26/guides/metal/">WWDC26 Metal guide</a> (search summary only)</li>
+  <li>CodeWeavers, <a href="https://support.codeweavers.com/en_US/advanced-settings-in-crossover-mac-26">Advanced Settings in CrossOver Mac 26</a> (search summary only)</li>
+  <li>Secondary: Skyfire Works, <a href="https://skyfireworks.io/velocity/gptk4">What Actually Changed in Game Porting Toolkit 4</a> (binary analysis, 9 June 2026)</li>
+  <li>Secondary: shattered.io, <a href="https://shattered.io/nvidia-dlss-5-apple-silicon-metal-workaround-2026/">Nvidia DLSS 5 Ported to Apple Silicon at 2 FPS</a> (links no primary sources)</li>
+  <li>Secondary: <a href="https://www.club386.com/nvidia-dlss-5-release-date/">Club386</a> and <a href="https://80.lv/articles/nvidia-finally-announces-launch-date-for-its-controversial-dlss-5">80.lv</a> on the DLSS 5 release date</li>
+  <li>This repository: <code>docs/ARCHITECTURE.md</code>, <code>docs/FRAME_GENERATION.md</code>, <code>RenderSettings.swift</code>, <code>RendererCoordinator.swift</code>, <code>VisionFlowProvider.swift</code>, <code>MetalFXSpatialUpscaler.swift</code></li>
+</ul>
+
+</main>
+</body>
+</html>

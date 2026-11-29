@@ -58,6 +58,19 @@ protocol ControlPanelViewDelegate: AnyObject {
     func controlPanel(_ panel: ControlPanelView, didChangeSamplingMode mode: SamplingMode)
     func controlPanel(_ panel: ControlPanelView, didChangeSharpness value: Float)
 
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralRendering value: NeuralRendering)
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralIntensity value: Float)
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralDetail value: Float)
+    func controlPanel(_ panel: ControlPanelView, didToggleNeuralTemporal enabled: Bool)
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralResolution value: NeuralResolution)
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralLook value: NeuralLook)
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralColour value: Float)
+    func controlPanel(_ panel: ControlPanelView, didToggleNeuralSplitView enabled: Bool)
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralCadence value: NeuralCadence)
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralTone value: Float)
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralStructure value: Float)
+    func controlPanel(_ panel: ControlPanelView, didChangeFrameGenerationEngine value: FrameGenerationEngine)
+
     func controlPanel(_ panel: ControlPanelView, didToggleDynamicResolution enabled: Bool)
     func controlPanel(_ panel: ControlPanelView, didChangeDynamicMinimum value: Float)
     func controlPanel(_ panel: ControlPanelView, didChangeDynamicMaximum value: Float)
@@ -148,6 +161,25 @@ final class ControlPanelView: NSView {
     // Frame generation: segment 0 is "Off", the rest map onto FrameGenerationMode.
     private let frameGenerationControl = GlassSegmented.make(["Off"] + FrameGenerationMode.allCases.map(\.title))
     private let artifactGuardControl = GlassSegmented.make(ArtifactGuard.allCases.map(\.rawValue))
+    private let frameGenerationEngineDropdown = CompactDropdown()
+
+    // Neural rendering (DLSS 5)
+    private let neuralRenderingDropdown = CompactDropdown()
+    private let neuralIntensitySlider = NSSlider(value: 1.0, minValue: 0.0, maxValue: 2.0, target: nil, action: nil)
+    private let neuralIntensityValueLabel = NSTextField(labelWithString: "1.00")
+    private let neuralDetailSlider = NSSlider(value: 1.0, minValue: 0.0, maxValue: 4.0, target: nil, action: nil)
+    private let neuralDetailValueLabel = NSTextField(labelWithString: "1.00")
+    private let neuralTemporalSwitch = GlassSwitch()
+    private let neuralResolutionControl = GlassSegmented.make(NeuralResolution.allCases.map(\.rawValue))
+    private let neuralLookDropdown = CompactDropdown()
+    private let neuralColourSlider = NSSlider(value: 1.0, minValue: 0.0, maxValue: 2.0, target: nil, action: nil)
+    private let neuralColourValueLabel = NSTextField(labelWithString: "1.00")
+    private let neuralSplitSwitch = GlassSwitch()
+    private let neuralToneSlider = NSSlider(value: 1.0, minValue: 0.0, maxValue: 1.0, target: nil, action: nil)
+    private let neuralToneValueLabel = NSTextField(labelWithString: "1.00")
+    private let neuralStructureSlider = NSSlider(value: 1.0, minValue: 0.0, maxValue: 1.0, target: nil, action: nil)
+    private let neuralStructureValueLabel = NSTextField(labelWithString: "1.00")
+    private let neuralCadenceControl = GlassSegmented.make(NeuralCadence.allCases.map(\.rawValue))
     private let outputTargetLabel = GlassLabel.make("—", font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold))
     private var resolvedTargetFPS = 0
 
@@ -235,6 +267,23 @@ final class ControlPanelView: NSView {
             frameGenerationControl.selectedSegment = 0
         }
         artifactGuardControl.selectedSegment = ArtifactGuard.allCases.firstIndex(of: settings.artifactGuard) ?? 1
+        frameGenerationEngineDropdown.selectItem(withTitle: settings.frameGenerationEngine.rawValue)
+        neuralRenderingDropdown.selectItem(withTitle: settings.neuralRendering.rawValue)
+        neuralIntensitySlider.floatValue = settings.neuralIntensity
+        GlassMotion.crossfade(neuralIntensityValueLabel, to: String(format: "%.2f", settings.neuralIntensity))
+        neuralDetailSlider.floatValue = settings.neuralDetail
+        GlassMotion.crossfade(neuralDetailValueLabel, to: String(format: "%.2f", settings.neuralDetail))
+        neuralTemporalSwitch.isOn = settings.neuralTemporal
+        neuralResolutionControl.selectedSegment = NeuralResolution.allCases.firstIndex(of: settings.neuralResolution) ?? 1
+        neuralLookDropdown.selectItem(withTitle: settings.neuralLook.rawValue)
+        neuralColourSlider.floatValue = settings.neuralColour
+        GlassMotion.crossfade(neuralColourValueLabel, to: String(format: "%.2f", settings.neuralColour))
+        neuralSplitSwitch.isOn = settings.neuralSplitView
+        neuralToneSlider.floatValue = settings.neuralTone
+        GlassMotion.crossfade(neuralToneValueLabel, to: String(format: "%.2f", settings.neuralTone))
+        neuralStructureSlider.floatValue = settings.neuralStructure
+        GlassMotion.crossfade(neuralStructureValueLabel, to: String(format: "%.2f", settings.neuralStructure))
+        neuralCadenceControl.selectedSegment = NeuralCadence.allCases.firstIndex(of: settings.neuralCadence) ?? 0
 
         captureCursorSwitch.isOn = capture.showsCursor
         captureFPSSlider.integerValue = capture.framesPerSecond
@@ -469,6 +518,30 @@ final class ControlPanelView: NSView {
             self.delegate?.controlPanel(self, didChangeUpscalingAlgorithm: value)
         }
 
+        frameGenerationEngineDropdown.items = FrameGenerationEngine.allCases.map(\.rawValue)
+        frameGenerationEngineDropdown.onSelectionChanged = { [weak self] title, _ in
+            guard let self, !self.isApplyingValues,
+                  let value = FrameGenerationEngine(rawValue: title) else { return }
+            self.delegate?.controlPanel(self, didChangeFrameGenerationEngine: value)
+        }
+        neuralRenderingDropdown.items = NeuralRendering.allCases.map(\.rawValue)
+        neuralRenderingDropdown.onSelectionChanged = { [weak self] title, _ in
+            guard let self, !self.isApplyingValues,
+                  let value = NeuralRendering(rawValue: title) else { return }
+            self.syncDependentControls()
+            self.delegate?.controlPanel(self, didChangeNeuralRendering: value)
+        }
+
+        neuralLookDropdown.items = NeuralLook.allCases.map(\.rawValue)
+        neuralLookDropdown.onSelectionChanged = { [weak self] title, _ in
+            guard let self, !self.isApplyingValues, let value = NeuralLook(rawValue: title) else { return }
+            self.delegate?.controlPanel(self, didChangeNeuralLook: value)
+        }
+        neuralResolutionControl.target = self
+        neuralResolutionControl.action = #selector(handleNeuralResolutionChanged)
+        neuralCadenceControl.target = self
+        neuralCadenceControl.action = #selector(handleNeuralCadenceChanged)
+
         samplingControl.target = self
         samplingControl.action = #selector(handleSamplingChanged)
 
@@ -494,7 +567,7 @@ final class ControlPanelView: NSView {
             self.delegate?.controlPanel(self, didChangeOutputResolution: size)
         }
 
-        for control in [frameGenerationControl, artifactGuardControl, samplingControl, upscalerDropdown, resolutionModeControl, aspectControl, placementControl] as [NSView] {
+        for control in [frameGenerationControl, artifactGuardControl, frameGenerationEngineDropdown, neuralRenderingDropdown, neuralResolutionControl, neuralCadenceControl, neuralLookDropdown, samplingControl, upscalerDropdown, resolutionModeControl, aspectControl, placementControl] as [NSView] {
             control.widthAnchor.constraint(equalToConstant: GlassMetrics.controlWidth).isActive = true
         }
 
@@ -506,6 +579,8 @@ final class ControlPanelView: NSView {
         let switches: [(GlassSwitch, Selector)] = [
             (captureCursorSwitch, #selector(handleCursorCaptureChanged)),
             (dynamicResolutionSwitch, #selector(handleDynamicResolutionChanged)),
+            (neuralTemporalSwitch, #selector(handleNeuralTemporalChanged)),
+            (neuralSplitSwitch, #selector(handleNeuralSplitChanged)),
             (hudSwitch, #selector(handleHUDSwitch))
         ]
         for (control, action) in switches {
@@ -518,6 +593,11 @@ final class ControlPanelView: NSView {
             (captureFPSSlider, #selector(handleCaptureFPSChanged)),
             (queueDepthSlider, #selector(handleQueueDepthChanged)),
             (sharpnessSlider, #selector(handleSharpnessChanged)),
+            (neuralIntensitySlider, #selector(handleNeuralIntensityChanged)),
+            (neuralDetailSlider, #selector(handleNeuralDetailChanged)),
+            (neuralColourSlider, #selector(handleNeuralColourChanged)),
+            (neuralToneSlider, #selector(handleNeuralToneChanged)),
+            (neuralStructureSlider, #selector(handleNeuralStructureChanged)),
             (dynamicMinSlider, #selector(handleDynamicMinChanged)),
             (dynamicMaxSlider, #selector(handleDynamicMaxChanged))
         ]
@@ -530,7 +610,7 @@ final class ControlPanelView: NSView {
 
     private func applySliderAccent() {
         let color = GlassAccent.color
-        for slider in [captureFPSSlider, queueDepthSlider, sharpnessSlider, dynamicMinSlider, dynamicMaxSlider] {
+        for slider in [captureFPSSlider, queueDepthSlider, sharpnessSlider, dynamicMinSlider, dynamicMaxSlider, neuralIntensitySlider, neuralDetailSlider, neuralColourSlider, neuralToneSlider, neuralStructureSlider] {
             slider.trackFillColor = color
         }
     }
@@ -894,7 +974,7 @@ final class ControlPanelView: NSView {
     }
 
     private func makeSections() -> NSView {
-        let groups = [makeCaptureGroup(), makeFrameGenerationGroup(), makeScalingGroup(), makeDynamicResolutionGroup()]
+        let groups = [makeCaptureGroup(), makeFrameGenerationGroup(), makeNeuralRenderingGroup(), makeScalingGroup(), makeDynamicResolutionGroup()]
         let leftColumn = makeColumn([groups[0], groups[1]])
         let rightColumn = makeColumn([groups[2], groups[3]])
         revealViews.append(contentsOf: [groups[0], groups[2], groups[1], groups[3]])
@@ -1038,13 +1118,30 @@ final class ControlPanelView: NSView {
         group.addRow(SettingRow.control("Multiplier", symbol: "sparkles", help: "2×, 3× and 4× mean that many presented frames per captured frame.", control: frameGenerationControl))
         group.addRow(SettingRow.control("Output", symbol: "gauge.with.dots.needle.67percent", help: "The frame rate MetalDuck presents: capture rate × multiplier. It follows the multiplier, so there is no separate limit to guess.", control: outputTargetLabel))
         group.addRow(SettingRow.control("Artifact guard", symbol: "shield.lefthalf.filled", help: "In fast action, in-between frames can tear or show see-through copies of what moves. Balanced and Strong keep those moments closer to the real frames: clean, a little less smooth there. Calm scenes are not affected.", control: artifactGuardControl))
+        group.addRow(SettingRow.control("Engine", symbol: "cpu", help: "What builds the in-between frames. MetalDuck Flow is the app's own: optical flow and a warp, at any moment between two frames. DLSS Frame Gen runs NVIDIA's frame generation network through MLX-DLSS, from a weights file you choose in Settings; it costs more GPU time, so keep the input small for 3× and 4×. Pairs it has not finished in time use MetalDuck Flow.", control: frameGenerationEngineDropdown))
         group.addRow(SettingRow.control("Stats overlay", symbol: "chart.bar.xaxis", help: "Show capture, generated and output FPS in the corner of the scaled window.", control: hudSwitch))
+        return group
+    }
+
+    private func makeNeuralRenderingGroup() -> NSView {
+        let group = SettingsGroup(title: "Neural Rendering", symbol: "wand.and.rays")
+        group.addRow(SettingRow.control("Model", symbol: "brain", help: "DLSS 5 redraws lighting and material detail in every captured frame before anything else happens to it. It runs NVIDIA's network through MLX-DLSS, from a model file you prepare from your own NVIDIA library and choose in Settings. It is slow: about 35 ms per megapixel on an M2 Max, so in Auto and Native it captures inside 1920×1080 (1280×720 at Full network size) and scales to at most 1920×1080; Manual uses the sizes you type. It was trained on games and also changes text and HUDs.", control: neuralRenderingDropdown))
+        group.addRow(SettingRow.slider("Intensity", symbol: "dial.medium", help: "Overall strength of the effect. 0 shows the source's own colours.", slider: neuralIntensitySlider, value: neuralIntensityValueLabel))
+        group.addRow(SettingRow.slider("Detail", symbol: "circle.grid.cross", help: "Strength of the fine changes: texture, reflections, contact shadows.", slider: neuralDetailSlider, value: neuralDetailValueLabel))
+        group.addRow(SettingRow.control("Network size", symbol: "square.resize.down", help: "The size DLSS 5 reads the capture at. Half and Third give it a reduced copy and lay what it changed back over the full-size capture: the picture keeps its sharpness, the relighting is a little softer, and the network takes a fraction of the time. Full gives it every pixel. 2× gives it the capture enlarged to twice the size, four times the work of Full, and captures inside 960×540: it can bring out more where faces and cloth are small in the picture, and did less than Full on a close-up.", control: neuralResolutionControl))
+        group.addRow(SettingRow.control("Network rate", symbol: "forward.frame", help: "Every 2nd runs DLSS 5 on every other captured frame. The frames between reuse what it changed last time, moved along the optical flow, so they cost a fraction of a network run. Relighting can trail slightly on fast motion and on parts of the picture that were hidden a frame ago. Works at Half and Third network size, and with Compare.", control: neuralCadenceControl))
+        group.addRow(SettingRow.control("Look", symbol: "camera.filters", help: "Standard is the strongest. Natural is gentler, Cinematic is film-like, and Neutral turns tone and structure off.", control: neuralLookDropdown))
+        group.addRow(SettingRow.slider("Colour", symbol: "paintpalette", help: "Strength of the broad colour and lighting changes.", slider: neuralColourSlider, value: neuralColourValueLabel))
+        group.addRow(SettingRow.slider("Tone", symbol: "sun.max", help: "The network's own lighting and colour control. 1 is the look's full strength; lower keeps more of the source's lighting. To favour texture over relighting, lower Tone and leave Structure at 1.", slider: neuralToneSlider, value: neuralToneValueLabel))
+        group.addRow(SettingRow.slider("Structure", symbol: "circle.hexagongrid", help: "The network's own control for occlusion, reflections and the scattering that makes skin and cloth read as real. 1 is the look's full strength; lower keeps more of the source's surfaces. To favour relighting over texture, lower Structure and leave Tone at 1.", slider: neuralStructureSlider, value: neuralStructureValueLabel))
+        group.addRow(SettingRow.control("Compare", symbol: "rectangle.split.2x1", help: "Shows the untouched capture on the left half and DLSS 5 on the right, with a line between them.", control: neuralSplitSwitch))
+        group.addRow(SettingRow.control("Temporal", symbol: "clock.arrow.2.circlepath", help: "Keep history between frames, which steadies the picture. Its optical flow is shared with frame generation, so it costs little on top. Off renders each frame on its own, and may flicker.", control: neuralTemporalSwitch))
         return group
     }
 
     private func makeScalingGroup() -> NSView {
         let group = SettingsGroup(title: "Scaling", symbol: "arrow.up.left.and.arrow.down.right")
-        group.addRow(SettingRow.control("Upscaler", symbol: "wand.and.stars", help: "MetalFX Spatial is sharper; Native Linear is cheaper.", control: upscalerDropdown))
+        group.addRow(SettingRow.control("Upscaler", symbol: "wand.and.stars", help: "MetalFX Spatial is sharper; Native Linear is cheaper. RTX VSR 2× doubles the picture with NVIDIA's video upscaler through MLX-DLSS, from a weights file you choose in Settings, and MetalFX Spatial covers the scale that is left.", control: upscalerDropdown))
         group.addRow(SettingRow.control("Resolution", symbol: "aspectratio", help: "Auto captures up to about 1920×1080 worth of pixels and scales the picture up to the overlay: cheapest, and softer than the source on a large window. Native captures the source at its own size and scales nothing, so only frame generation runs: sharpest, and the most GPU work. Manual uses the two sizes below.", control: resolutionModeControl))
         group.addRow(SettingRow.control("Input", symbol: "arrow.down.right.and.arrow.up.left", help: "The size the source is captured and processed at, in pixels. The source keeps its shape and fits inside this size. It is never captured larger than it is. Lower is faster.", control: inputResolutionField))
         group.addRow(SettingRow.control("Output", symbol: "arrow.up.left.and.arrow.down.right", help: "The size the picture is scaled to, in pixels. It is held to the overlay's own size, since pixels past that are thrown away.", control: outputResolutionField))
@@ -1192,6 +1289,16 @@ final class ControlPanelView: NSView {
         // Dynamic resolution changes the capture size itself, which Native and Manual fix.
         let automatic = selectedResolutionMode == .automatic
         dynamicResolutionSwitch.isEnabled = automatic
+        let neuralOn = neuralRenderingDropdown.titleOfSelectedItem == NeuralRendering.dlss5.rawValue
+        neuralTemporalSwitch.isEnabled = neuralOn
+        neuralSplitSwitch.isEnabled = neuralOn
+        neuralResolutionControl.isEnabled = neuralOn
+        neuralCadenceControl.isEnabled = neuralOn
+        neuralLookDropdown.isEnabled = neuralOn
+        for (slider, label) in [(neuralIntensitySlider, neuralIntensityValueLabel), (neuralDetailSlider, neuralDetailValueLabel), (neuralColourSlider, neuralColourValueLabel), (neuralToneSlider, neuralToneValueLabel), (neuralStructureSlider, neuralStructureValueLabel)] {
+            slider.isEnabled = neuralOn
+            label.textColor = neuralOn ? .secondaryLabelColor : .tertiaryLabelColor
+        }
         let dynamicEnabled = dynamicResolutionSwitch.isOn && automatic
         for (slider, label) in [(dynamicMinSlider, dynamicMinValueLabel), (dynamicMaxSlider, dynamicMaxValueLabel)] {
             slider.isEnabled = dynamicEnabled
@@ -1352,6 +1459,67 @@ final class ControlPanelView: NSView {
         let value = sharpnessSlider.floatValue
         sharpnessValueLabel.stringValue = String(format: "%.2f", value)
         delegate?.controlPanel(self, didChangeSharpness: value)
+    }
+
+    @objc private func handleNeuralIntensityChanged() {
+        guard !isApplyingValues else { return }
+        let value = neuralIntensitySlider.floatValue
+        neuralIntensityValueLabel.stringValue = String(format: "%.2f", value)
+        delegate?.controlPanel(self, didChangeNeuralIntensity: value)
+    }
+
+    @objc private func handleNeuralDetailChanged() {
+        guard !isApplyingValues else { return }
+        let value = neuralDetailSlider.floatValue
+        neuralDetailValueLabel.stringValue = String(format: "%.2f", value)
+        delegate?.controlPanel(self, didChangeNeuralDetail: value)
+    }
+
+    @objc private func handleNeuralColourChanged() {
+        guard !isApplyingValues else { return }
+        let value = neuralColourSlider.floatValue
+        neuralColourValueLabel.stringValue = String(format: "%.2f", value)
+        delegate?.controlPanel(self, didChangeNeuralColour: value)
+    }
+
+    @objc private func handleNeuralResolutionChanged() {
+        guard !isApplyingValues else { return }
+        let values = NeuralResolution.allCases
+        let index = neuralResolutionControl.selectedSegment
+        guard values.indices.contains(index) else { return }
+        delegate?.controlPanel(self, didChangeNeuralResolution: values[index])
+    }
+
+    @objc private func handleNeuralToneChanged() {
+        guard !isApplyingValues else { return }
+        let value = neuralToneSlider.floatValue
+        neuralToneValueLabel.stringValue = String(format: "%.2f", value)
+        delegate?.controlPanel(self, didChangeNeuralTone: value)
+    }
+
+    @objc private func handleNeuralStructureChanged() {
+        guard !isApplyingValues else { return }
+        let value = neuralStructureSlider.floatValue
+        neuralStructureValueLabel.stringValue = String(format: "%.2f", value)
+        delegate?.controlPanel(self, didChangeNeuralStructure: value)
+    }
+
+    @objc private func handleNeuralCadenceChanged() {
+        guard !isApplyingValues else { return }
+        let values = NeuralCadence.allCases
+        let index = neuralCadenceControl.selectedSegment
+        guard values.indices.contains(index) else { return }
+        delegate?.controlPanel(self, didChangeNeuralCadence: values[index])
+    }
+
+    @objc private func handleNeuralSplitChanged() {
+        guard !isApplyingValues else { return }
+        delegate?.controlPanel(self, didToggleNeuralSplitView: neuralSplitSwitch.isOn)
+    }
+
+    @objc private func handleNeuralTemporalChanged() {
+        guard !isApplyingValues else { return }
+        delegate?.controlPanel(self, didToggleNeuralTemporal: neuralTemporalSwitch.isOn)
     }
 
     @objc private func handleDynamicResolutionChanged() {

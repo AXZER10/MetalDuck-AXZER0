@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MetalDuck: ideas for faster and better frame generation and upscaling</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1c1d1f; --quiet: #5d6168; --rule: #e2e3e6;
+    --accent: #b4571a; --accent-soft: #fbefe5; --code-bg: #f2f3f5;
+    --good: #1f7a4a; --warn: #9a6400; --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181a; --panel: #1f2023; --ink: #e9eaec; --quiet: #a3a7ae; --rule: #33353a;
+      --accent: #f0a165; --accent-soft: #33261c; --code-bg: #26282c;
+      --good: #6fcf97; --warn: #e5b450; --bad: #f28b82;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 48px 24px 96px; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 23px; margin: 56px 0 12px; padding-top: 20px; border-top: 1px solid var(--rule); }
+  h3 { font-size: 18px; margin: 32px 0 8px; }
+  p, li { max-width: 74ch; }
+  .meta { color: var(--quiet); font-size: 14px; margin: 0 0 28px; }
+  .part { color: var(--accent); font-size: 13px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
+  a { color: var(--accent); }
+  code { font: 13.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 24px; font-size: 14.5px; }
+  th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--rule); }
+  th { font-size: 12.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--quiet); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td p { margin: 0 0 6px; }
+  .id { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent); white-space: nowrap; }
+  .callout { background: var(--accent-soft); border-left: 3px solid var(--accent); padding: 12px 16px; border-radius: 0 8px 8px 0; margin: 16px 0 24px; }
+  .callout p { margin: 0; } .callout p + p { margin-top: 8px; }
+  .idea { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 16px 20px; margin: 16px 0; }
+  .idea h3 { margin: 0 0 6px; font-size: 17px; }
+  .idea p { margin: 6px 0; }
+  .facts { color: var(--quiet); font-size: 13.5px; margin-top: 10px; }
+  .facts b { color: var(--ink); font-weight: 600; }
+  .tag { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; margin-right: 4px; }
+  .speed { color: var(--good); } .quality { color: var(--accent); } .both { color: var(--warn); }
+  nav { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 20px; margin: 24px 0; }
+  nav ol { margin: 0; padding-left: 20px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>MetalDuck: ideas for faster and better frame generation and upscaling</h1>
+<p class="meta">Written 28 November 2026 against branch <code>phase-6-release</code> (commit <code>124c87e</code>). Timings marked "measured here" were taken on this Mac (Apple M5 Pro, macOS 27.2.1).</p>
+
+<p>The single most promising idea is to add Apple's own machine-learning frame interpolation as a second engine. macOS 26 ships it in VideoToolbox, built for real-time use, and on this Mac it built one in-between 1080p frame in 8.6 ms. It has hard limits, so it would sit beside the current engine, not replace it. Before that, a small benchmark tool is worth building, because nothing in the repository can currently say whether a change made the picture better.</p>
+
+<ul>
+  <li><strong>Build first:</strong> an offline benchmark that scores generated frames against real ones (idea M1).</li>
+  <li><strong>Quick wins:</strong> stop allocating textures on every frame, feed Vision a properly filtered picture, leave unchanged pixels alone, and stop drawing when the source is still (E1, E2, Q2, E3).</li>
+  <li><strong>Bigger bets:</strong> Apple's low-latency interpolation and super resolution as optional engines (Q1, U1), and an FSR-style scaler and sharpener that works at any size (U2).</li>
+  <li><strong>Not worth chasing:</strong> MetalFX frame interpolation and RIFE-style models. Reasons are in the last section.</li>
+</ul>
+
+<nav>
+  <ol>
+    <li><a href="#today">Where the time goes today</a></li>
+    <li><a href="#measured">What Apple's built-in processors do on this Mac</a></li>
+    <li><a href="#measure">Measure first</a></li>
+    <li><a href="#efficiency">Efficiency ideas</a></li>
+    <li><a href="#fg">Frame generation quality ideas</a></li>
+    <li><a href="#up">Upscaling quality ideas</a></li>
+    <li><a href="#no">What I would not pursue</a></li>
+    <li><a href="#order">Suggested order</a></li>
+    <li><a href="#sources">Sources</a></li>
+  </ol>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="today">Where the time goes today</h2>
+<p>From reading the code. The millisecond figures are the ones recorded in the code comments and README, measured by the original author on an M1 Pro at about 1820×1140; I did not re-measure them.</p>
+<table>
+  <tr><th>Step</th><th>How often</th><th>Cost noted in the code</th><th>Scales with</th></tr>
+  <tr><td>Copy the capture into the frame ring</td><td>Every captured frame</td><td>Not measured</td><td>Capture size</td></tr>
+  <tr><td>Downscale to 800 px for Vision</td><td>Every captured frame</td><td>Small</td><td>Fixed</td></tr>
+  <tr><td>Vision optical flow, forward and backward</td><td>Every pair</td><td>About 15–20 ms, two requests in parallel</td><td>Fixed (800 px)</td></tr>
+  <tr><td>Block search, checks, median</td><td>Every pair</td><td>About 4.3 ms of GPU</td><td>Capture size ÷ 16</td></tr>
+  <tr><td>Fuse block and Vision motion</td><td>Every pair</td><td>About 0.3 ms</td><td>Fixed (flow size)</td></tr>
+  <tr><td>Splat motion to the moment shown</td><td>Every in-between frame</td><td>About 0.4 ms</td><td>Fixed (flow size)</td></tr>
+  <tr><td>Draw the in-between frame</td><td>Every in-between frame</td><td>Not measured</td><td>Capture size</td></tr>
+  <tr><td>Scale and sharpen</td><td>Every output frame</td><td>Not measured</td><td>Output size</td></tr>
+</table>
+<p>Two things follow. The per-pair work is roughly fixed, so the cost that grows in the new Native mode is the copy and the in-between draw, both at full capture size. And Vision's flow is the slowest single step, which sets how far the picture must trail the source.</p>
+
+<!-- ============================================================ -->
+<h2 id="measured">What Apple's built-in processors do on this Mac</h2>
+<p>macOS 15.4 added <code>VTFrameProcessor</code> to VideoToolbox, and macOS 26 added two "low-latency" effects to it that Apple describes as designed for real-time use: frame interpolation and super resolution. I wrote a small test program to ask this Mac what it supports and to time it.</p>
+
+<h3>Low-latency frame interpolation</h3>
+<table>
+  <tr><th>Input</th><th>In-between frames per pair</th><th class="num">Time per pair</th><th>Equivalent to</th></tr>
+  <tr><td>1280×720</td><td>1 (at the midpoint)</td><td class="num">3.0 ms</td><td>2×</td></tr>
+  <tr><td>1280×720</td><td>3 (at ¼, ½, ¾)</td><td class="num">8.8 ms</td><td>4×</td></tr>
+  <tr><td>1920×1080</td><td>1</td><td class="num">8.6 ms</td><td>2×</td></tr>
+  <tr><td>1920×1080</td><td>3</td><td class="num">25.6 ms</td><td>4×</td></tr>
+  <tr><td>2560×1440</td><td>1</td><td class="num">refused</td><td></td></tr>
+</table>
+<ul>
+  <li><strong>Size limit:</strong> the system reports a maximum of 1920 on either side and 2,073,600 pixels in total, which is exactly 1920×1080. With its built-in 2× upscale the limit drops to 640 on a side and 230,400 pixels.</li>
+  <li><strong>Positions:</strong> in-between frames sit at fixed fractions: the midpoint, or quarters, or eighths. That gives 2×, 4× and 8×. There is no clean 3×.</li>
+  <li><strong>Pixel format:</strong> only <code>420v</code>, 8-bit video with colour at half resolution. MetalDuck works in full-resolution BGRA.</li>
+  <li><strong>Session start:</strong> 14–34 ms here. Apple's header warns that model loading can take longer than a frame.</li>
+</ul>
+
+<h3>Low-latency super resolution</h3>
+<table>
+  <tr><th>Input</th><th>Factor</th><th>Output</th><th class="num">Time per frame</th></tr>
+  <tr><td>1280×720</td><td>1.5×</td><td>1920×1080</td><td class="num">2.1 ms</td></tr>
+  <tr><td>960×540</td><td>2×</td><td>1920×1080</td><td class="num">1.4 ms</td></tr>
+  <tr><td>640×360</td><td>2×</td><td>1280×720</td><td class="num">0.7 ms</td></tr>
+</table>
+<ul>
+  <li><strong>Size limit:</strong> input between 96×96 and 1280×1280. At 1280×720 only 1.5× is offered; at 1920×1080 nothing is.</li>
+  <li><strong>Factors:</strong> 1.5, 2 and 4 exist, but which ones are offered depends on the input size.</li>
+</ul>
+
+<div class="callout">
+  <p><strong>How far to trust these numbers.</strong> They are wall-clock times for one synchronous call, averaged over 20 runs after 5 warm-up runs, on a synthetic moving checkerboard. They say what the call costs. They say nothing about how good the result looks, and real footage may time differently. Picture quality is the open question that idea M1 exists to answer.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="measure"><span class="part">Measure first</span><br>One tool before any of the rest</h2>
+
+<div class="idea">
+  <h3><span class="id">M1</span> An offline benchmark for quality and cost</h3>
+  <p>A command-line target in the package. It reads a video file, hides every second frame (or three of every four), asks the engine to rebuild them, and compares each rebuilt frame with the real one. It reports a quality score and the time per frame.</p>
+  <p>The README quotes results like "33.3 dB against a frame at the true halfway point", so the original author had something like this, but it is not in the repository. Without it, every idea below is a guess about the picture. With it, two engines or two settings can be compared in a minute, and the thresholds in the code (35% unmatched, 0.3% hard area) can be re-checked instead of trusted.</p>
+  <p>The frame generation engine already takes Metal textures and has no dependency on the capture or the UI, so it can be driven from a file reader. The package split from phase 1 makes this straightforward.</p>
+  <p class="facts"><b>Effort:</b> medium. <b>Risk:</b> low. <b>Unlocks:</b> every quality idea below.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="efficiency"><span class="part">Efficiency</span><br>Same picture, less work</h2>
+
+<div class="idea">
+  <h3><span class="id">E1</span> <span class="tag speed">speed</span> Reuse the block search's textures</h3>
+  <p><code>BlockMotionEstimator.estimate</code> creates eight new <code>rgba32Float</code> textures and a buffer for every pair of captures, and <code>gatedFields</code> creates three more and another buffer. At 60 captures a second that is over 600 texture allocations a second. The luma pyramid next to it is already recycled; these are not.</p>
+  <p>Keep a small pool keyed by size and hand textures back when a pair leaves the list of six. The field textures could also be <code>rgba16Float</code>, half the memory, since they hold small vectors and a cost.</p>
+  <p class="facts"><b>Effort:</b> small. <b>Risk:</b> low. <b>Expected gain:</b> fewer hitches and less memory churn; the size of it needs measuring.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">E2</span> <span class="tag both">speed + quality</span> Give Vision a properly filtered picture</h3>
+  <p>The picture sent to Vision is shrunk to 800 px in one bilinear step (<code>MPSImageBilinearScale</code>). Bilinear reads four source pixels per output pixel. From a 1920-wide capture that is acceptable. In Native mode from a 3456-wide capture it skips most of the picture, so fine detail and text turn into flicker, and flicker looks like motion to an optical flow.</p>
+  <p>The block search already builds a correct average at quarter size (<code>blockLumaQuarter</code> averages each 4×4 block). Shrinking from a box-filtered half or quarter-size image, or generating mipmaps, fixes it for almost no cost.</p>
+  <p class="facts"><b>Effort:</b> small. <b>Risk:</b> low. <b>Matters most:</b> in Native mode on large windows.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">E3</span> <span class="tag speed">speed</span> Stop drawing when the source is still</h3>
+  <p>When a video is paused or a game sits on a menu, the capture service correctly drops the repeated pictures. The render loop still runs at the full output rate and presents the same frame 120 times a second. Lowering the display link's rate after a short period with no new capture, and raising it on the next one, saves most of the GPU and battery in that state.</p>
+  <p class="facts"><b>Effort:</b> small. <b>Risk:</b> low; the first frame after a pause must not arrive late.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">E4</span> <span class="tag speed">speed</span> A "flow detail" setting that adapts to the Mac</h3>
+  <p>Flow runs at a fixed 800 px with two pairs in flight, values tuned on an M1 Pro. Lossless Scaling exposes the same trade as "flow scale" and "performance mode". Here it could be automatic: the app already measures how long each flow takes (<code>flowReadyLatency</code>). If flow regularly arrives later than one capture interval, step the size down; if it arrives with plenty of time to spare, step it up for finer motion.</p>
+  <p class="facts"><b>Effort:</b> small to medium. <b>Risk:</b> the block search and splat thresholds were tuned at 800 px and need re-checking at other sizes, which is what M1 is for.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">E5</span> <span class="tag speed">speed</span> Respond to heat and Low Power Mode</h3>
+  <p>Nothing reads <code>ProcessInfo.thermalState</code> or <code>isLowPowerModeEnabled</code>. On a MacBook a long 4× session at Native size will heat up and then stutter when the system throttles. Stepping down first (smaller flow, then a lower multiplier) keeps motion even. The reworked dynamic resolution already has the mechanism; this adds two more inputs to it.</p>
+  <p class="facts"><b>Effort:</b> small. <b>Risk:</b> low.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">E6</span> <span class="tag speed">speed</span> Skip the full-size copy of each capture</h3>
+  <p>Every captured frame is copied into one of five ring textures. At 3456×2234 that is about 31 MB per frame. The capture already arrives as a Metal texture backed by a shared surface, so the ring could hold on to those surfaces instead of copying them.</p>
+  <p class="facts"><b>Effort:</b> medium. <b>Risk:</b> medium. ScreenCaptureKit recycles a fixed number of surfaces (the queue depth, 3 to 8), and holding five of them back could stall the stream. Needs an experiment before committing.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">E7</span> <span class="tag speed">speed</span> One flow request instead of two</h3>
+  <p>Each pair runs Vision twice, once in each direction. Two options are worth timing. Vision has a stateful request, <code>VNTrackOpticalFlowRequest</code>, meant for consecutive frames. VideoToolbox has its own optical flow processor (macOS 15.4, supported on this Mac) whose result object carries both directions from one call. I did not time either, and the VideoToolbox one belongs to the family Apple describes as built for editing quality, so it may be slower.</p>
+  <p class="facts"><b>Effort:</b> medium, as an experiment. <b>Risk:</b> the vectors may be scaled differently; revision 2 of the current request reported about 0.38 of the true motion, per the code comments.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="fg"><span class="part">Frame generation quality</span><br>Better in-between frames</h2>
+
+<div class="idea">
+  <h3><span class="id">Q1</span> <span class="tag quality">quality</span> Apple's low-latency interpolation as a second engine</h3>
+  <p>This is a trained model built for the job, where the current engine combines a general optical flow with hand-tuned rules for the cases it gets wrong. On timing alone it fits: 8.6 ms per pair at 1080p for 2×, 25.6 ms for 4×, against a 33 ms gap between captures at 30 fps. It would also remove Vision, the block search and the splat for the pairs it handles.</p>
+  <p>It cannot replace the current engine, for four reasons:</p>
+  <ul>
+    <li><strong>1080p ceiling.</strong> It suits Auto resolution, whose pixel budget is exactly 1920×1080, and Manual at or below that. Native mode on a large window cannot use it.</li>
+    <li><strong>Fixed positions.</strong> MetalDuck builds each frame for the exact moment it reaches the screen. This engine builds frames at quarters. That lines up when the source has a steady rate that divides the display's (24 or 30 into 120), and not for a game with an uneven frame rate.</li>
+    <li><strong>Colour at half resolution.</strong> The <code>420v</code> format softens coloured text and UI edges. Fine for film, visible on a desktop or a game HUD.</li>
+    <li><strong>macOS 26 or later.</strong> The app's minimum is 15.2, so it must stay optional.</li>
+  </ul>
+  <p>The sensible shape is an "Engine" choice: the current one as default and everywhere, Apple's where the source qualifies. Whether its pictures are actually better is unknown until M1 compares them on real footage.</p>
+  <p class="facts"><b>Effort:</b> large (a conversion to and from <code>420v</code>, pixel buffer pools, a frame schedule by position, fallback rules). <b>Risk:</b> medium. <b>Do after:</b> M1.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">Q2</span> <span class="tag quality">quality</span> Leave unchanged pixels alone</h3>
+  <p>Subtitles, a game's HUD, a player's controls and letterbox bars do not move, but the motion under and around them does, and a flow field is smooth, so it drags their edges along. I found no rule in <code>flowInterpolateBlocks</code> that protects them. A cheap one: where a pixel and its small neighbourhood are the same in both captures, show it as it is and ignore the motion there.</p>
+  <p>This is the most common visible fault in every frame generator that works from the screen, and the fix costs a few texture reads per pixel.</p>
+  <p class="facts"><b>Effort:</b> small. <b>Risk:</b> low; a flat background that truly is static behaves the same either way. <b>Check with:</b> a clip with subtitles over a pan.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">Q3</span> <span class="tag quality">quality</span> An output rate that follows the display</h3>
+  <p>The renderer places every frame by time, so it can already turn any source rate into any output rate. The UI hides that behind 2×, 3× and 4×. Some combinations then land on a rate the display cannot show evenly: 3× of 30 is 90 fps, which a 120 Hz panel has no clean way to present.</p>
+  <p>Add a "Match display" choice that sets the output to the screen's refresh rate and lets the multiplier fall out of it. A 24 fps film becomes 120 (in effect 5×), a 50 fps stream becomes 100 or 120. Lossless Scaling added the same thing as its adaptive mode.</p>
+  <p class="facts"><b>Effort:</b> small; mostly settings and the label. <b>Risk:</b> low.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">Q4</span> <span class="tag quality">quality</span> A low-latency mode for games that predicts instead of waits</h3>
+  <p>Today the picture waits for the next real frame, so it trails the source by a capture interval plus the flow time. For a game, that delay is felt in the controls. The alternative is to push the newest frame forward along the motion just measured, without waiting. Nothing is delayed, but wherever something new comes into view there is no real picture to show, so edges of moving objects smear. VR headsets use this approach for exactly that trade.</p>
+  <p class="facts"><b>Effort:</b> large. <b>Risk:</b> high; quality is clearly worse than waiting. Worth it only if games are the main use.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="up"><span class="part">Upscaling quality</span><br>Sharper when scaling up</h2>
+
+<div class="idea">
+  <h3><span class="id">U1</span> <span class="tag quality">quality</span> Apple's low-latency super resolution as an upscaler</h3>
+  <p>At 2.1 ms for 720p to 1080p it is cheap enough to run on every output frame, and it is a trained model where MetalFX Spatial is a fixed filter. Its limits are tight: input no larger than 1280×1280, factors of 1.5 or 2 depending on size, and the same half-resolution colour format. It fits one case well: Manual resolution with a 1280×720 input. Anything it cannot reach would still need MetalFX or a resample to finish the job.</p>
+  <p class="facts"><b>Effort:</b> medium; shares the conversion and buffer work with Q1. <b>Risk:</b> medium. <b>Requires:</b> macOS 26.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">U2</span> <span class="tag both">speed + quality</span> An FSR 1 scaler and a contrast-adaptive sharpener</h3>
+  <p>AMD's FSR 1 is two small shaders under an MIT-style licence: an edge-aware upscaler (EASU, a 12-tap kernel) and a sharpener (RCAS) that backs off where contrast is already high. Both port directly to Metal, work at any size and factor up to 2× per side, and run on every Mac the app supports.</p>
+  <p>The sharpener is the part to take first. The current sharpen step is a plain four-neighbour unsharp mask, which puts halos around text and hard edges at the strengths the profiles use. RCAS is the same cost class and is built to avoid that. It would improve Native mode too, where no scaler runs at all.</p>
+  <p class="facts"><b>Effort:</b> small for RCAS, medium for EASU. <b>Risk:</b> low. <b>Note:</b> whether EASU beats MetalFX Spatial here is unknown; MetalFX may well be built on similar ideas.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">U3</span> <span class="tag quality">quality</span> An anime-specific scaler for the Anime profile</h3>
+  <p>Anime4K is a set of small neural-network shaders (MIT licence) made for line art and flat colour, where general scalers blur lines. Its guide says each step up in model size doubles the time, and gives a middle-sized model about 5 ms as an example. At 120 output frames a second there are 8.3 ms per frame for everything, so only the smallest variants fit, unless it is combined with U4.</p>
+  <p class="facts"><b>Effort:</b> medium (the shaders are GLSL and need porting). <b>Risk:</b> medium; cost on Apple GPUs is unmeasured.</p>
+</div>
+
+<div class="idea">
+  <h3><span class="id">U4</span> <span class="tag speed">speed</span> Scale the real frames once, not every output frame</h3>
+  <p>Scaling runs after frame generation, on every frame shown: 120 times a second at 4×. Scaling only the captured frames, 30 times a second, and generating in-between frames at the larger size would cut the scaler's work to a quarter. That is what makes an expensive scaler (U1, U3) affordable. The price is that the in-between draw then runs on more pixels.</p>
+  <p>Which order wins depends on the scaler: for cheap MetalFX the current order is right, for a costly one the other probably is. It should be a measured choice per scaler.</p>
+  <p class="facts"><b>Effort:</b> medium; the renderer assumes one order. <b>Risk:</b> low. <b>Decide with:</b> M1.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="no">What I would not pursue</h2>
+<table>
+  <tr><th style="width:30%">Idea</th><th>Why not</th></tr>
+  <tr>
+    <td>MetalFX frame interpolation (<code>MTLFXFrameInterpolator</code>, macOS 26)</td>
+    <td>It takes a depth texture and a motion-vector texture from the game's own renderer. A screen capture has neither. The same is true of MetalFX's temporal scalers. These are for game developers, not for a tool working from pixels.</td>
+  </tr>
+  <tr>
+    <td>RIFE or similar open models through Core ML</td>
+    <td>The RIFE paper reports 68 ms for a 1080p frame on its test GPU, and a community tool reports about 51 ms per frame at 720p on an M5 through PyTorch. Apple's built-in model did 1080p in 8.6 ms here. An open model might look better, but it cannot meet an 8 ms frame slot.</td>
+  </tr>
+  <tr>
+    <td>VideoToolbox frame rate conversion and super resolution (the non-low-latency ones)</td>
+    <td>Apple describes them as designed for high-quality video editing. Both are supported on this Mac, but they are not meant to keep up with a live picture. They would suit an "export a smoother file" feature, which is a different product.</td>
+  </tr>
+  <tr>
+    <td>Copying Lossless Scaling's method</td>
+    <td>It is closed, and the coverage I found describes its settings and results, not how it works. Its developer reports version 3 cut GPU load by about 40% at 2× and latency by about 24% over version 2. The ideas worth borrowing are the visible ones: a flow scale (E4) and an adaptive output rate (Q3).</td>
+  </tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="order">Suggested order</h2>
+<table>
+  <tr><th style="width:8%">Step</th><th>What</th><th>Why now</th></tr>
+  <tr><td class="id">1</td><td>M1, the benchmark</td><td>Everything after it can then be judged by a number.</td></tr>
+  <tr><td class="id">2</td><td>E1, E2, E3, Q2</td><td>Small, low risk, and each fixes something already wrong.</td></tr>
+  <tr><td class="id">3</td><td>Q3 and the RCAS half of U2</td><td>Small, and both are visible to a user straight away.</td></tr>
+  <tr><td class="id">4</td><td>E4, E5</td><td>Make the app behave on slower and hotter Macs.</td></tr>
+  <tr><td class="id">5</td><td>Q1 as an experiment inside the benchmark</td><td>Find out whether Apple's model beats the current engine on real clips before building the integration.</td></tr>
+  <tr><td class="id">6</td><td>Q1 and U1 in the app, then U4</td><td>Only if step 5 says the pictures are better.</td></tr>
+  <tr><td class="id">7</td><td>E6, E7, U3, Q4</td><td>Each needs its own experiment, and none blocks the others.</td></tr>
+</table>
+
+<h3>Questions that change the order</h3>
+<ul>
+  <li><strong>Video or games?</strong> For video, Q1, Q2 and U1 matter most. For games, Q4 and E4 do, and Q1's fixed positions fit badly.</li>
+  <li><strong>Which Macs must it run well on?</strong> My timings are from an M5 Pro. On a base M1 the same calls will be several times slower, which could rule Q1 out at 4×.</li>
+  <li><strong>Is macOS 26 acceptable for the best mode?</strong> Q1 and U1 need it; everything else works on 15.2.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="sources">Sources</h2>
+<p>Read on 28 November 2026.</p>
+<ul>
+  <li>Local macOS 27.2 SDK headers: <code>VTFrameProcessor_LowLatencyFrameInterpolation.h</code>, <code>VTFrameProcessor_LowLatencySuperResolutionScaler.h</code>, <code>VTFrameProcessor_FrameRateConversion.h</code>, <code>MTLFXFrameInterpolator.h</code>, <code>VNTrackOpticalFlowRequest.h</code>. Limits and timings are from a test program run on this Mac.</li>
+  <li><a href="https://developer.apple.com/videos/play/wwdc2025/300/">Apple, WWDC25 session 300: Enhance your app with machine-learning-based video effects</a></li>
+  <li><a href="https://developer.apple.com/documentation/videotoolbox/vtlowlatencysuperresolutionscalerconfiguration">Apple documentation: VTLowLatencySuperResolutionScalerConfiguration</a></li>
+  <li><a href="https://developer.apple.com/forums/thread/814646">Apple Developer Forums: low-latency frame interpolation and super resolution with VTFrameProcessor</a> (a developer's report, no reply from Apple)</li>
+  <li><a href="https://developer.apple.com/forums/thread/801487">Apple Developer Forums: VideoToolbox super resolution</a> (model download failures on macOS 26)</li>
+  <li><a href="https://gist.github.com/agyild/82219c545228d70c5604f865ce0b0ce5">FSR 1 (EASU and RCAS) ported to mpv</a>, with AMD's licence text</li>
+  <li><a href="https://github.com/bloc97/Anime4K">Anime4K</a> and its <a href="https://github.com/bloc97/Anime4K/blob/master/md/GLSL_Instructions_Advanced.md">advanced guide</a></li>
+  <li><a href="https://artoriuz.github.io/blog/mpv_upscaling.html">Artoriuz: Mathematically evaluating mpv's resampling algorithms</a> (small trained scalers scored well above Lanczos and bilinear on its test image)</li>
+  <li><a href="https://www.ecva.net/papers/eccv_2022/papers_ECCV/papers/136740608-supp.pdf">RIFE, ECCV 2022 supplementary material</a> (timings by resolution)</li>
+  <li><a href="https://www.tomshardware.com/video-games/pc-gaming/lossless-scaling-3-update-touts-greatly-improved-latency-and-performance-universal-frame-gen-tool-boasts-24-percent-reduced-latency">Tom's Hardware</a> and <a href="https://wccftech.com/lossless-scaling-frame-generation-gets-3-0-beta-update-reducing-artifacts-and-improving-latency/">Wccftech</a> on Lossless Scaling 3. I could only read search summaries of these, not the full articles.</li>
+</ul>
+
+</main>
+</body>
+</html>

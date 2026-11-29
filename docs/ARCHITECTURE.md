@@ -5,6 +5,8 @@
 - `MetalDuckKit` (`Sources/MetalDuck`): everything. A library, so it can be tested.
 - `MetalDuck` (`Sources/MetalDuckApp`): the executable. It calls `MetalDuckApplication.run()`.
 - `MetalDuckKitTests` (`Tests/MetalDuckKitTests`): tests for the pure logic.
+- `MetalDuckNeural` (`Sources/MetalDuckNeural`): the optional neural stages, and the only
+  code that touches MLX. Built unless `METALDUCK_NEURAL=0`. See `docs/NEURAL.md`.
 
 `Present.metal` is bundled as source and compiled at launch, so building does not need
 the Metal Toolchain.
@@ -42,6 +44,9 @@ the Metal Toolchain.
 - `FrameGeneration/`
   - `MetalFXFrameGenerationEngine`, `VisionFlowProvider`, `BlockMotionEstimator`,
     `FlowSplatter`: motion estimation and the in-between frame.
+- `Neural/`
+  - `NeuralStage`, `NeuralPlan`: which neural stages the settings ask for, and the bridge
+    to `MetalDuckNeural`. Without that module the bridge reports itself unavailable.
 - `Core/`
   - `RenderSettings`, `Profile`, `ProfileManager`: settings and their storage.
   - `PipelineLog`: timings and events for the Monitor.

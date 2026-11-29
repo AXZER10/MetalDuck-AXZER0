@@ -1,0 +1,635 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MetalDuck: how it works, what to improve, and two feature plans</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1c1d1f; --quiet: #5d6168; --rule: #e2e3e6;
+    --accent: #b4571a; --accent-soft: #fbefe5; --code-bg: #f2f3f5;
+    --good: #1f7a4a; --warn: #9a6400; --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181a; --panel: #1f2023; --ink: #e9eaec; --quiet: #a3a7ae; --rule: #33353a;
+      --accent: #f0a165; --accent-soft: #33261c; --code-bg: #26282c;
+      --good: #6fcf97; --warn: #e5b450; --bad: #f28b82;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 920px; margin: 0 auto; padding: 48px 24px 96px; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 23px; margin: 56px 0 12px; padding-top: 20px; border-top: 1px solid var(--rule); }
+  h3 { font-size: 18px; margin: 32px 0 8px; }
+  h4 { font-size: 15px; margin: 24px 0 6px; text-transform: uppercase; letter-spacing: .04em; color: var(--quiet); }
+  p, li { max-width: 74ch; }
+  .meta { color: var(--quiet); font-size: 14px; margin: 0 0 28px; }
+  .part { color: var(--accent); font-size: 13px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
+  a { color: var(--accent); }
+  code { font: 13.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--code-bg); padding: 14px 16px; border-radius: 8px; overflow-x: auto; margin: 12px 0 20px; }
+  pre code { background: none; padding: 0; font-size: 13px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 24px; font-size: 14.5px; }
+  th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--rule); }
+  th { font-size: 12.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--quiet); font-weight: 600; }
+  td p { margin: 0 0 6px; }
+  .callout { background: var(--accent-soft); border-left: 3px solid var(--accent); padding: 12px 16px; border-radius: 0 8px 8px 0; margin: 16px 0 24px; }
+  .callout p { margin: 0; }
+  .callout p + p { margin-top: 8px; }
+  .tag { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+  .bug { color: var(--bad); } .gap { color: var(--warn); } .idea { color: var(--good); }
+  nav { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 20px; margin: 24px 0; }
+  nav ol { margin: 0; padding-left: 20px; }
+  nav li { margin: 2px 0; }
+  figure { margin: 20px 0 8px; }
+  figcaption { color: var(--quiet); font-size: 13.5px; margin-top: 6px; }
+  svg { width: 100%; height: auto; display: block; }
+  .box { fill: var(--panel); stroke: var(--quiet); stroke-width: 1.2; }
+  .box-accent { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.6; }
+  .lbl { fill: var(--ink); font: 600 13px -apple-system, Helvetica, Arial, sans-serif; }
+  .sub { fill: var(--quiet); font: 11.5px -apple-system, Helvetica, Arial, sans-serif; }
+  .arrow { stroke: var(--quiet); stroke-width: 1.2; fill: none; }
+  .arrowhead { fill: var(--quiet); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>MetalDuck: how it works, what to improve, and two feature plans</h1>
+<p class="meta">Based on the source at commit <code>b8e91f0</code> (release 1.3.2), read on 28 November 2026. Findings come from reading the code; nothing here was measured by running the app.</p>
+
+<h2 style="border-top:none;margin-top:8px;padding-top:0">Summary</h2>
+<p>MetalDuck captures a window or display with ScreenCaptureKit, builds in-between frames from optical flow, upscales the result with MetalFX, and draws it in a click-through overlay that sits exactly on top of the source. The frame generation side is carefully built and well documented. The weak spots are around it: how settings reach the capture stream, how the scale is chosen, and how a source is picked.</p>
+<ul>
+  <li><strong>Biggest problem found:</strong> capture settings live in three places that disagree. A profile's capture rate, queue depth and cursor setting do not reach the stream until you move a capture control, and the capture resolution silently changes when you do.</li>
+  <li><strong>Resolution scaler (feature 1):</strong> half of it already exists unused. The capture stream accepts a preferred size, and MetalFX already takes explicit input and output sizes. The real work is the settings model, the UI, and letting the overlay be a different size from the source window.</li>
+  <li><strong>Window picker (feature 2):</strong> macOS ships exactly the picker you describe, <code>SCContentSharingPicker</code>. It returns a ready-made content filter. The work is teaching the capture service to start from a filter instead of a window ID.</li>
+  <li><strong>Do first:</strong> fix the capture settings problem. Both features sit on top of it.</li>
+</ul>
+
+<nav>
+  <ol>
+    <li><a href="#how">Report 1: how the app works</a></li>
+    <li><a href="#improve">Report 1: what to improve</a></li>
+    <li><a href="#scaler">Report 2: manual input and output resolution</a></li>
+    <li><a href="#picker">Report 2: native window and app picker</a></li>
+    <li><a href="#order">Suggested order of work</a></li>
+  </ol>
+</nav>
+
+<!-- ===================================================================== -->
+<h2 id="how"><span class="part">Report 1</span><br>How the app works</h2>
+
+<p>The app is one Swift package with a single executable target, about 13,000 lines of Swift and 1,000 lines of Metal shader. It needs macOS 15 and Apple silicon. It has no third-party dependencies.</p>
+
+<figure>
+<svg viewBox="0 0 900 250" role="img" aria-label="Frame pipeline from capture to overlay">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0L10 5L0 10z"/></marker>
+  </defs>
+  <!-- row 1 -->
+  <rect class="box" x="10" y="20" width="160" height="70" rx="8"/>
+  <text class="lbl" x="90" y="48" text-anchor="middle">Capture</text>
+  <text class="sub" x="90" y="66" text-anchor="middle">ScreenCaptureKit stream</text>
+  <text class="sub" x="90" y="80" text-anchor="middle">skip repeats, rate cap</text>
+
+  <rect class="box" x="210" y="20" width="160" height="70" rx="8"/>
+  <text class="lbl" x="290" y="48" text-anchor="middle">Stage</text>
+  <text class="sub" x="290" y="66" text-anchor="middle">copy into ring of 5</text>
+  <text class="sub" x="290" y="80" text-anchor="middle">place on steady beat</text>
+
+  <rect class="box" x="410" y="20" width="160" height="70" rx="8"/>
+  <text class="lbl" x="490" y="48" text-anchor="middle">Motion</text>
+  <text class="sub" x="490" y="66" text-anchor="middle">Vision flow at 800 px</text>
+  <text class="sub" x="490" y="80" text-anchor="middle">+ GPU block search</text>
+
+  <path class="arrow" d="M170 55H208" marker-end="url(#ah)"/>
+  <path class="arrow" d="M370 55H408" marker-end="url(#ah)"/>
+
+  <!-- row 2 -->
+  <rect class="box-accent" x="210" y="150" width="160" height="70" rx="8"/>
+  <text class="lbl" x="290" y="178" text-anchor="middle">Build frame</text>
+  <text class="sub" x="290" y="196" text-anchor="middle">splat and warp both</text>
+  <text class="sub" x="290" y="210" text-anchor="middle">captures to moment t</text>
+
+  <rect class="box" x="410" y="150" width="160" height="70" rx="8"/>
+  <text class="lbl" x="490" y="178" text-anchor="middle">Upscale</text>
+  <text class="sub" x="490" y="196" text-anchor="middle">MetalFX Spatial or</text>
+  <text class="sub" x="490" y="210" text-anchor="middle">linear resample</text>
+
+  <rect class="box" x="610" y="150" width="130" height="70" rx="8"/>
+  <text class="lbl" x="675" y="178" text-anchor="middle">Present</text>
+  <text class="sub" x="675" y="196" text-anchor="middle">sharpen, aspect fill</text>
+  <text class="sub" x="675" y="210" text-anchor="middle">into the drawable</text>
+
+  <rect class="box" x="775" y="150" width="115" height="70" rx="8"/>
+  <text class="lbl" x="832" y="178" text-anchor="middle">Overlay</text>
+  <text class="sub" x="832" y="196" text-anchor="middle">click-through panel</text>
+  <text class="sub" x="832" y="210" text-anchor="middle">over the source</text>
+
+  <path class="arrow" d="M290 90V148" marker-end="url(#ah)"/>
+  <path class="arrow" d="M490 90V120H330V148" marker-end="url(#ah)"/>
+  <path class="arrow" d="M370 185H408" marker-end="url(#ah)"/>
+  <path class="arrow" d="M570 185H608" marker-end="url(#ah)"/>
+  <path class="arrow" d="M740 185H773" marker-end="url(#ah)"/>
+
+  <rect class="box" x="610" y="20" width="280" height="70" rx="8"/>
+  <text class="lbl" x="750" y="48" text-anchor="middle">Display clock</text>
+  <text class="sub" x="750" y="66" text-anchor="middle">CAMetalDisplayLink on its own thread</text>
+  <text class="sub" x="750" y="80" text-anchor="middle">picks moment t, about one capture behind</text>
+  <path class="arrow" d="M620 90V120H350V148" marker-end="url(#ah)"/>
+</svg>
+<figcaption>The top row runs on the capture queue as frames arrive. The bottom row runs once per display refresh on the render thread.</figcaption>
+</figure>
+
+<h3>The stages</h3>
+<table>
+  <tr><th style="width:17%">Stage</th><th>What happens</th><th style="width:30%">Where</th></tr>
+  <tr>
+    <td>Pick a source</td>
+    <td>The app lists displays and up to 120 windows from <code>SCShareableContent</code>. You choose a mode (Automatic, Display, Window) and an entry in a dropdown. The choice becomes a <code>CaptureTarget</code>.</td>
+    <td><code>CaptureSourceCatalog.swift</code><br><code>MainViewController.swift</code></td>
+  </tr>
+  <tr>
+    <td>Capture</td>
+    <td>A <code>SCStream</code> delivers BGRA frames at the display's own rate. Each frame is wrapped as a Metal texture with no copy. Frames showing the same picture as the last one are dropped (a 128×72 grid of sample points is compared). The profile's capture rate is then applied with a token bucket, by timestamp. A brightness histogram flags hard cuts.</td>
+    <td><code>ScreenCaptureKitCaptureService.swift</code></td>
+  </tr>
+  <tr>
+    <td>Follow the window</td>
+    <td>Each frame carries the window's place on screen, which moves and resizes the overlay. Once a second the service checks whether the app opened a full-screen window or closed the captured one, and retargets the stream.</td>
+    <td>same file, <code>checkWindowFollow</code><br><code>ScalingOverlayController.swift</code></td>
+  </tr>
+  <tr>
+    <td>Stage</td>
+    <td>The frame is copied into a ring of five textures. A cadence tracker moves frame times onto a steady beat when the source has one (24 fps video in a browser). The ring lets output trail capture by a fixed delay.</td>
+    <td><code>RendererCoordinator.swift</code>, <code>stageCurrentFrameTexture</code>, <code>CadenceTracker</code></td>
+  </tr>
+  <tr>
+    <td>Motion</td>
+    <td>The frame is downscaled to 800 px on the long side and handed to Vision optical flow (revision 1), forward and backward, up to two pairs at once. A GPU block search runs beside it to catch objects Vision misses, and the same search detects unrelated frame pairs and "hard" pairs.</td>
+    <td><code>VisionFlowProvider.swift</code><br><code>BlockMotionEstimator.swift</code><br><code>Present.metal</code></td>
+  </tr>
+  <tr>
+    <td>Build the frame</td>
+    <td>On every refresh, the display link gives the time the frame will reach the screen. The renderer subtracts the presentation delay, finds the two captures around that moment, and warps both to it by splatting. Near a real frame it shows the real frame. Across a cut it holds the older frame. The Artifact guard pulls hard pairs toward the nearer real frame.</td>
+    <td><code>RendererCoordinator.swift</code>, <code>resolvePresentationTextures</code><br><code>MetalFXFrameGenerationEngine.swift</code><br><code>FlowSplatter.swift</code></td>
+  </tr>
+  <tr>
+    <td>Upscale</td>
+    <td>The frame that will be shown is scaled by one factor to an intermediate texture, with MetalFX Spatial or a linear resample. The factor is the fit between input and drawable, clamped to 0.5–3.0.</td>
+    <td><code>effectiveScale</code>, <code>upscaleIfNeeded</code><br><code>MetalFXSpatialUpscaler.swift</code></td>
+  </tr>
+  <tr>
+    <td>Present</td>
+    <td>A full-screen triangle draws the texture into the drawable with aspect fill (it crops, never letterboxes) and an optional sharpen.</td>
+    <td><code>Present.metal</code>, <code>fragmentPresent</code></td>
+  </tr>
+  <tr>
+    <td>Overlay</td>
+    <td>A borderless, non-activating panel that ignores mouse events. It sits just under popup menus, or under the Dock and menu bar when the source is full screen. It stays one point short of the source so the source app still counts as visible and keeps drawing.</td>
+    <td><code>ScalingOverlayController.swift</code></td>
+  </tr>
+</table>
+
+<h3>Threads</h3>
+<ul>
+  <li><strong>Main thread:</strong> AppKit UI, overlay window moves, stats labels.</li>
+  <li><strong>Capture queue:</strong> sample handling, repeat detection, staging and the flow request. It takes the render lock while staging.</li>
+  <li><strong>Render thread:</strong> a dedicated run loop where <code>CAMetalDisplayLink</code> fires. All drawing happens here under the same render lock.</li>
+  <li><strong>Vision:</strong> flow requests run on their own queues and store results by frame pair.</li>
+</ul>
+
+<h3>Settings and profiles</h3>
+<p><code>RenderSettings</code> holds everything about scaling and frame generation. <code>CaptureConfiguration</code> holds rate, queue depth, cursor and a preferred pixel size. A <code>Profile</code> pairs the two. <code>SettingsStore</code> is a lock-guarded copy that the render thread snapshots each frame. Three profiles are built in (Games, Anime, Video) and custom ones are saved to UserDefaults.</p>
+
+<h3>Around the pipeline</h3>
+<ul>
+  <li><strong>Safety:</strong> a stop shortcut is required before the first start, Control-Option-Command-Escape always stops, and a watchdog (<code>RunGuard</code>) watches for a hung main thread while the overlay is up.</li>
+  <li><strong>Monitor:</strong> <code>PipelineLog</code> collects timings from every stage and feeds the in-app Monitor page and a log file.</li>
+  <li><strong>UI:</strong> a custom AppKit control panel (<code>ControlPanelView</code>, <code>GlassUI</code>), a menu-bar item, a guide sheet.</li>
+  <li><strong>Site:</strong> <code>site/</code> is a separate React landing page and does not affect the app.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2 id="improve"><span class="part">Report 1</span><br>What to improve</h2>
+
+<p>Ordered by how much each one affects what a user sees. <span class="tag bug">bug</span> means the code does something other than what the UI or README says. <span class="tag gap">gap</span> means missing or dead. <span class="tag idea">idea</span> is new capability.</p>
+
+<table>
+  <tr><th style="width:4%">#</th><th style="width:27%">Finding</th><th>Detail and fix</th></tr>
+
+  <tr>
+    <td>1</td>
+    <td><span class="tag bug">bug</span><br><strong>Capture settings exist in three copies that disagree</strong></td>
+    <td>
+      <p><code>AppDelegate</code> creates the capture service with 30 fps and a preferred size of 1920×1080. <code>MainViewController</code> keeps its own copy (60 fps, no preferred size) and gives that one to the renderer. Selecting a profile only updates the view controller's copy (<code>applyCaptureConfiguration</code>). The service receives a new configuration only when you move the capture rate, queue depth or cursor control.</p>
+      <p>Effects: the Games profile says 60 fps but the stream keeps the 30 fps cap until a capture control is touched. The capture is limited to about 2 megapixels at first, then jumps to the window's native size after any capture control is touched, because the pushed copy has no preferred size.</p>
+      <p><strong>Fix:</strong> one <code>CaptureConfiguration</code>, owned by the view controller, pushed to the renderer in <code>applyProfile</code> and again before <code>start</code>. Remove the hardcoded copy in <code>AppDelegate</code>.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>2</td>
+    <td><span class="tag bug">bug</span><br><strong>Setting changes are never saved</strong></td>
+    <td>
+      <p><code>ProfileManager.updateActiveProfile</code> has no callers. Slider and switch changes live only in <code>SettingsStore</code> and are lost when you switch profile or relaunch. The <code>+</code> button copies the stored profile, not what is on screen, although the README says it saves the current settings.</p>
+      <p><strong>Fix:</strong> call <code>updateActiveProfile</code> from <code>updateRenderSettings</code> and <code>updateCaptureConfiguration</code> for custom profiles, and build new profiles from <code>settingsStore.snapshot()</code>. For built-in profiles, either keep an "edited" copy or offer "Save as new profile".</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>3</td>
+    <td><span class="tag bug">bug</span><br><strong>Refresh changes the selected window</strong></td>
+    <td>
+      <p><code>refreshCaptureSources</code> jumps to the first window whose title contains a browser name every time it runs in Window mode. The selection is also stored as an index into a list sorted by area, so it can point at a different window after any refresh.</p>
+      <p><strong>Fix:</strong> remember the selected <code>CGWindowID</code> and re-find it after a refresh. Drop the browser preference, or use it only when nothing is selected yet. The picker in feature 2 removes most of this code.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>4</td>
+    <td><span class="tag bug">bug</span><br><strong>The scale factor mostly does nothing</strong></td>
+    <td>
+      <p>With "Fit to output" on, which every built-in profile uses, <code>effectiveScale</code> clamps the result to the fit. Values above 1.0 have no effect, so the Anime profile's 1.25× and the Video profile's 1.15× are ignored.</p>
+      <p>Once the capture is at native size (see finding 1), the fit is just under 1.0 because the overlay is one point shorter than the source. A 2000×1200 capture then goes through the scaler to about 1996×1198 on every frame and is stretched back. That costs GPU time and a little sharpness for nothing.</p>
+      <p><strong>Fix:</strong> treat a result within about 1% of the input as identity and skip the pass. Replace the factor with explicit sizes, as in feature 1.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>5</td>
+    <td><span class="tag bug">bug</span><br><strong>"MetalFX Temporal" is Spatial</strong></td>
+    <td>
+      <p>The dropdown offers it and the Games profile selects it, but <code>upscaleIfNeeded</code> runs the spatial scaler for both. A temporal scaler needs depth and motion vectors, which a screen capture does not have.</p>
+      <p><strong>Fix:</strong> remove the option and map saved profiles to Spatial when decoding.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>6</td>
+    <td><span class="tag bug">bug</span><br><strong>Dynamic resolution reacts to the wrong signal</strong></td>
+    <td>
+      <p>It compares the time between display-link callbacks with the target frame time. The link fires at the requested rate whether the GPU is keeping up or not, so the signal barely moves. When it does act, it only lowers the final upscale, which is the cheapest stage. Frame generation, the expensive part, still runs at capture resolution.</p>
+      <p><strong>Fix:</strong> drive it from the GPU time already measured in the command buffer's completion handler, and make it lower the capture resolution instead (the stream can be resized live with <code>updateConfiguration</code>).</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>7</td>
+    <td><span class="tag bug">bug</span><br><strong>Picture and source can drift apart at screen edges</strong></td>
+    <td>
+      <p>When the source window is partly off screen or under the Dock, the overlay is clamped to the visible area, but the whole captured picture is still aspect-filled into that smaller rectangle. The picture is then cropped and scaled differently from the window beneath it.</p>
+      <p><strong>Fix:</strong> when the overlay is clamped, pass the matching sub-rectangle of the source to the present pass as a UV crop.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>8</td>
+    <td><span class="tag gap">gap</span><br><strong>Dead and misleading paths</strong></td>
+    <td>
+      <ul>
+        <li><code>CaptureStaleError.framesStalled</code> is never thrown, so the auto-recovery in <code>handleRendererError</code> never runs. A stalled stream is only reported by the 2-second health check.</li>
+        <li><code>sourceFPS</code> is set equal to <code>captureFPS</code>, so the HUD's Source and Capture rows always match and the "source app is throttling" hint cannot appear.</li>
+        <li>The app asks for Accessibility permission at launch. Nothing uses it: the shortcuts go through <code>RegisterEventHotKey</code>, which does not need it.</li>
+        <li>Core Graphics fallbacks and macOS 12–14 availability branches remain, although the package requires macOS 15. One of them ends in a <code>fatalError</code>.</li>
+        <li>The embedded fallback shader in <code>RendererCoordinator</code> lacks every frame generation kernel. If the resource file were missing, the app would start and frame generation would fail.</li>
+      </ul>
+    </td>
+  </tr>
+
+  <tr>
+    <td>9</td>
+    <td><span class="tag gap">gap</span><br><strong>Release signing</strong></td>
+    <td>
+      <p><code>create_release.sh</code> signs ad hoc by default (<code>CODESIGN_IDENTITY</code> is <code>-</code>) and does not notarize. macOS ties Screen Recording permission to the signature, so users are likely to be asked again after each update, and Gatekeeper will warn on first open. The bundle identifier is also spelled <code>com.nycolazs.metaldduck</code>.</p>
+      <p><strong>Fix:</strong> sign with a Developer ID and notarize. Decide on the bundle identifier before doing so, because changing it later resets permissions and saved profiles.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>10</td>
+    <td><span class="tag gap">gap</span><br><strong>No tests and no CI</strong></td>
+    <td>
+      <p>There is no test target and no workflow. Much of the tricky logic is pure and easy to test: <code>CadenceTracker</code>, the rate token bucket, cut detection, <code>effectiveScale</code>, profile decoding, the overlay rectangle maths.</p>
+      <p><strong>Fix:</strong> split the package into a library target and a thin executable, add a test target, and run <code>swift build</code> and <code>swift test</code> on a macOS runner. The thresholds in the README (35% unmatched, 0.3% hard area) deserve fixture tests so later changes cannot move them unnoticed.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>11</td>
+    <td><span class="tag gap">gap</span><br><strong>Two very large files</strong></td>
+    <td>
+      <p><code>RendererCoordinator.swift</code> (1,411 lines) owns the display link, the frame ring, timing, scaling, presenting and stats. <code>GlassUI.swift</code> is 1,984 lines. Splitting the renderer into frame timeline, scaler and presenter would make both features below easier to add and test.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>12</td>
+    <td><span class="tag idea">idea</span><br><strong>Sound runs ahead of the picture</strong></td>
+    <td>
+      <p>The README puts the picture 115–130 ms behind for 24 fps video. Nothing compensates the audio. macOS 14.2 added Core Audio process taps, which can capture one app's audio and mute its direct output, so the app could replay it with a matching delay. This is a sizeable project and needs its own permission prompt.</p>
+    </td>
+  </tr>
+
+  <tr>
+    <td>13</td>
+    <td><span class="tag idea">idea</span><br><strong>Smaller opportunities</strong></td>
+    <td>
+      <ul>
+        <li><strong>Per-app profiles:</strong> choose a profile automatically from the captured app's bundle identifier. This pairs well with the picker.</li>
+        <li><strong>HDR:</strong> capture is forced to SDR and the pipeline is 8-bit BGRA. HDR video is tone-mapped down.</li>
+        <li><strong>Flow size by device:</strong> 800 px and two pairs in flight were tuned on an M1 Pro. Faster chips could use more, a base M1 may want less.</li>
+        <li><strong>Precompiled shaders:</strong> the Metal library is compiled from source at every launch. A prebuilt <code>.metallib</code> shortens startup and catches shader errors at build time.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+<!-- ===================================================================== -->
+<h2 id="scaler"><span class="part">Report 2 · Feature 1</span><br>Manual input and output resolution</h2>
+
+<p>The feature is two pairs of numbers: the resolution the picture is captured and processed at, and the resolution it is scaled to. Both ends already have a hook in the code. Neither is exposed.</p>
+
+<h3>What decides the two resolutions today</h3>
+<table>
+  <tr><th style="width:14%"></th><th>Decided by</th><th>User control</th></tr>
+  <tr>
+    <td><strong>Input</strong></td>
+    <td><code>resolveCaptureSize</code> in the capture service. If <code>preferredPixelSize</code> is set, it keeps that pixel <em>area</em> and reshapes it to the window's aspect. Otherwise it uses the window's native pixels.</td>
+    <td>None. The value is 1920×1080 by accident at launch and nil later (finding 1).</td>
+  </tr>
+  <tr>
+    <td><strong>Output</strong></td>
+    <td>The overlay's drawable, which is the source window's rectangle in screen pixels. <code>effectiveScale</code> turns input and drawable into one factor, clamped to 0.5–3.0.</td>
+    <td>"Fit to output" and "Scale factor", which mostly cancel out (finding 4).</td>
+  </tr>
+</table>
+
+<div class="callout">
+  <p><strong>The decision that shapes this feature:</strong> what "output resolution" means when the overlay is glued to the source window.</p>
+  <p>If the overlay always matches the source window, the output resolution is fixed by that window and a manual value can only waste work. A manual output resolution is only meaningful if the overlay may be larger than the source: a 1280×720 game window shown at 2560×1440. That is how Lossless Scaling is used on Windows, and I recommend building it that way.</p>
+</div>
+
+<h3>Two ways people will use it</h3>
+<table>
+  <tr><th style="width:22%">Use</th><th>Input</th><th>Output</th><th>Gain</th></tr>
+  <tr>
+    <td><strong>Cheaper processing</strong></td>
+    <td>Lower than the window, for example 1280×720 for a 2560×1440 window</td>
+    <td>Same as the window</td>
+    <td>Frame generation runs on a quarter of the pixels. MetalFX recovers some sharpness. Useful at 4× on slower Macs.</td>
+  </tr>
+  <tr>
+    <td><strong>Real upscaling</strong></td>
+    <td>The game's own render size, in a small window</td>
+    <td>Larger than the window, up to the display</td>
+    <td>The game renders fewer pixels and runs faster. MetalDuck fills the screen.</td>
+  </tr>
+</table>
+
+<h3>Step 1: settings model</h3>
+<p>Add optional fields, so profiles saved earlier still load. <code>RenderSettings</code> has a hand-written decoder: use <code>decodeIfPresent</code> there, as <code>artifactGuard</code> already does. <code>CaptureConfiguration</code> uses the synthesized decoder, which already treats optionals as optional.</p>
+<pre><code>struct PixelSize: Codable, Equatable { var width: Int; var height: Int }
+
+enum OutputPlacement: String, Codable { case overSource, centered, fillDisplay }
+enum AspectMode: String, Codable { case fit, fill, stretch }
+
+// CaptureConfiguration — replaces preferredPixelSize
+var inputResolution: PixelSize?        // nil = the source's native pixels
+
+// RenderSettings
+var outputResolution: PixelSize?       // nil = same size as the source window
+var outputPlacement: OutputPlacement   // default .overSource
+var aspectMode: AspectMode             // default .fill (today's behaviour)</code></pre>
+<p>Fix finding 1 first. Without a single capture configuration, the input resolution would be overwritten the same way the 1080p value is today.</p>
+
+<h3>Step 2: input resolution</h3>
+<ul>
+  <li><strong>Where:</strong> <code>resolveCaptureSize</code> and <code>resizeStreamIfNeeded</code> in <code>ScreenCaptureKitCaptureService.swift</code>. Both currently work from an area. Move the logic into one function that returns exact stream dimensions.</li>
+  <li><strong>Rule:</strong> with <code>fit</code>, take the largest size with the source's aspect that fits inside the requested width and height. With <code>stretch</code>, use the numbers as typed. ScreenCaptureKit does the downscale itself (<code>scalesToFit</code> is already on), so it costs the app nothing.</li>
+  <li><strong>Limits:</strong> round to even numbers. Do not go above the source's native pixels, since there is no extra detail to capture. Do not go below 128×72: <code>pictureSamples</code> returns nil under that size, which switches off repeat and cut detection.</li>
+  <li><strong>Live changes:</strong> apply with <code>stream.updateConfiguration</code>, which <code>resizeStreamIfNeeded</code> already uses, instead of stopping and restarting the stream. The staging ring already clears itself when the frame size changes.</li>
+</ul>
+
+<h3>Step 3: output resolution inside the renderer</h3>
+<ul>
+  <li><strong>Replace the factor with a size.</strong> <code>effectiveScale</code> returns one <code>Float</code> and <code>upscaleIfNeeded</code> multiplies both axes by it. Change them to compute and take a target width and height. <code>MetalFXSpatialUpscaler</code> needs no change: it already builds its scaler from the two textures' sizes.</li>
+  <li><strong>Guard the scaler.</strong> Use MetalFX only when the target is at least as large as the input on both axes. Otherwise use the existing linear resample. Skip the pass when the sizes are within about 1% (finding 4).</li>
+  <li><strong>Clamp to the drawable.</strong> The existing comment in <code>effectiveScale</code> explains why: pixels beyond the drawable are computed and thrown away. The target should be the smaller of the requested output and the overlay's pixel size.</li>
+  <li><strong>Aspect.</strong> <code>presentationScale</code> always fills and crops. Add the <code>fit</code> case (letterbox) for when the typed output has a different shape from the source.</li>
+  <li><strong>Stats.</strong> <code>RendererStats</code> and the "in → out · scale" readout in the control panel already show the result. Report width and height scale separately if they can differ.</li>
+</ul>
+
+<h3>Step 4: let the overlay be a different size from the source</h3>
+<p>Today <code>ScalingOverlayController.updateFrame(to:)</code> receives the source rectangle with every frame and matches it. Add a placement step before it:</p>
+<ul>
+  <li><strong><code>overSource</code>:</strong> as today.</li>
+  <li><strong><code>centered</code>:</strong> convert the output resolution from pixels to points with the screen's <code>backingScaleFactor</code>, centre it on the source's screen, and clamp it to the screen.</li>
+  <li><strong><code>fillDisplay</code>:</strong> use the screen's frame and take the existing full-screen path (window level 19, joins the Space).</li>
+</ul>
+<p>The drawable follows the overlay's size automatically through <code>updateDrawableSize</code>. Keep the rule that leaves one point of the source uncovered only when the overlay is over the source; otherwise the source is already partly visible or fully hidden. If it is fully hidden, some apps stop drawing, which the code comments already describe for Firefox. Test this per app.</p>
+
+<div class="callout">
+  <p><strong>The hard part: the mouse.</strong> The overlay ignores clicks, so a click lands on whatever is underneath that point. While the overlay matches the source, that is the right spot. Once the picture is larger than the window, the button you see is no longer where the click goes.</p>
+  <p>This does not matter for video, or for games that capture the mouse and read relative movement (most first- and third-person games). It breaks menus and any game driven by an absolute cursor. Solving it means an event tap that remaps the pointer position into the source window, plus drawing a scaled cursor in the overlay. That needs Accessibility permission and is a project of its own. Ship the feature without it, say so in the UI, and treat cursor mapping as a follow-up.</p>
+</div>
+
+<h3>Step 5: controls</h3>
+<p>In the Scaling group of <code>ControlPanelView.swift</code>, replace "Fit to output" and "Scale factor" with:</p>
+<ul>
+  <li>A <strong>Resolution</strong> switch: Automatic or Manual. Automatic keeps today's behaviour.</li>
+  <li><strong>Input</strong> and <strong>Output</strong> rows, each with width and height fields and a preset menu (1280×720, 1600×900, 1920×1080, 2560×1440, 3840×2160, Source native, Display native).</li>
+  <li><strong>Placement</strong> (Over source, Centred, Fill display) and <strong>Aspect</strong> (Fit, Fill, Stretch), shown only in Manual.</li>
+</ul>
+<p>Use integer number fields and commit on Return or when focus leaves, not on every keystroke, because an input change reconfigures the stream. Add delegate methods next to <code>didChangeOutputScale</code> and handle them in <code>MainViewController</code> through <code>updateCaptureConfiguration</code> and <code>updateRenderSettings</code>. Show the values actually in use beside the fields, since both can be clamped.</p>
+
+<h3>Step 6: what else it touches</h3>
+<ul>
+  <li><strong>Dynamic resolution:</strong> switch it off in Manual mode, or redefine it as a lower bound on the input resolution (finding 6).</li>
+  <li><strong>Old profiles:</strong> keep decoding <code>outputScale</code> and <code>matchOutputResolution</code>, then ignore them. Nothing needs migrating because the factor had no effect with fit on.</li>
+  <li><strong>Window following:</strong> when the app goes full screen in a new window, the service retargets and the source size changes. Recompute the input size from the new source and keep the user's requested values, not the clamped ones.</li>
+  <li><strong>Guide and README:</strong> both describe the scale factor.</li>
+</ul>
+
+<h3>Size of the work</h3>
+<table>
+  <tr><th>Piece</th><th>Size</th><th>Risk</th></tr>
+  <tr><td>Single capture configuration (finding 1)</td><td>Small</td><td>Low</td></tr>
+  <tr><td>Settings model, input resolution, controls</td><td>Medium</td><td>Low</td></tr>
+  <tr><td>Output size in the renderer, aspect modes</td><td>Medium</td><td>Low</td></tr>
+  <tr><td>Overlay placement apart from the source</td><td>Medium</td><td>Medium: apps that stop drawing when covered, multiple displays, full-screen Spaces</td></tr>
+  <tr><td>Cursor remapping</td><td>Large</td><td>High: separate follow-up</td></tr>
+</table>
+
+<!-- ===================================================================== -->
+<h2 id="picker"><span class="part">Report 2 · Feature 2</span><br>Native window and app picker</h2>
+
+<p>The picker you see when sharing a window in a meeting is a system component any app can call: <code>SCContentSharingPicker</code>, in ScreenCaptureKit since macOS 14. MetalDuck already requires macOS 15, so it is available with no version checks. I confirmed the API names below against the SDK installed on this Mac.</p>
+
+<h3>How the picker works</h3>
+<ol>
+  <li>The app sets a configuration: which kinds of content may be chosen and what to leave out.</li>
+  <li>The app registers an observer, sets <code>isActive</code>, and calls <code>present</code>.</li>
+  <li>macOS shows its own picker, with window thumbnails and click-a-window-to-choose. The app cannot restyle it.</li>
+  <li>The observer receives an <code>SCContentFilter</code>, or a cancel, or an error.</li>
+  <li>The filter goes straight into <code>SCStream</code>. While a stream runs, the user can change the content from the system's screen-sharing menu-bar item and the observer is called again.</li>
+</ol>
+
+<h3>Why it fits this app</h3>
+<ul>
+  <li>It replaces a dropdown of up to 120 text titles sorted by area with thumbnails the user recognises.</li>
+  <li>It removes the index-based selection and browser guess behind finding 3.</li>
+  <li>macOS 15 periodically asks users to re-approve apps that record the screen without the system picker. Picker-based capture is the path Apple intends, and should reduce those prompts. Check the exact behaviour on a clean user account before promising it.</li>
+</ul>
+
+<h3>What does not fit, and how to handle it</h3>
+<table>
+  <tr><th style="width:30%">Mismatch</th><th>Handling</th></tr>
+  <tr>
+    <td>The picker returns a filter. The app is built around a <code>CGWindowID</code>.</td>
+    <td>The window ID, process ID and bundle identifier drive the full-screen follow logic and the choice of screen for the overlay. Since macOS 15.2 a filter exposes <code>includedWindows</code>, <code>includedApplications</code> and <code>includedDisplays</code>. Read them once and keep them beside the filter. Either raise the minimum system to 15.2, or on 15.0–15.1 match the filter's <code>contentRect</code> against <code>SCShareableContent</code> windows.</td>
+  </tr>
+  <tr>
+    <td>Choosing an <em>app</em> gives a display-shaped picture containing all of its windows.</td>
+    <td>The overlay model needs one rectangle to cover. Resolve an app choice to that app's main window with the logic already in <code>resolveSelection</code> (largest on-screen window of the bundle), and let the existing follow logic move between its windows.</td>
+  </tr>
+  <tr>
+    <td>A filter cannot be saved between launches.</td>
+    <td>Save the bundle identifier and window title. On launch, look for a match and show it as the current source, or show "Choose a source".</td>
+  </tr>
+  <tr>
+    <td>MetalDuck's own windows must not be offered.</td>
+    <td>Set <code>excludedBundleIDs</code>. A debug build run from <code>.build/debug</code> has no bundle identifier, so also set <code>excludedWindowIDs</code> from the app's own windows.</td>
+  </tr>
+</table>
+
+<h3>Step 1: a picker wrapper</h3>
+<p>A new file, for example <code>Sources/MetalDuck/Capture/ContentPicker.swift</code>. Sketch only; check the Swift spellings in Xcode.</p>
+<pre><code>import ScreenCaptureKit
+
+final class ContentPicker: NSObject, SCContentSharingPickerObserver {
+    var onPick: ((SCContentFilter, SCStream?) -&gt; Void)?
+    var onCancel: (() -&gt; Void)?
+    var onError: ((Error) -&gt; Void)?
+
+    private let picker = SCContentSharingPicker.shared
+
+    override init() {
+        super.init()
+        var configuration = SCContentSharingPickerConfiguration()
+        configuration.allowedPickerModes = [.singleWindow, .singleApplication, .singleDisplay]
+        configuration.excludedBundleIDs = [Bundle.main.bundleIdentifier].compactMap { $0 }
+        configuration.allowsChangingSelectedContent = true
+        picker.defaultConfiguration = configuration
+        picker.maximumStreamCount = 1
+        picker.add(self)
+        picker.isActive = true
+    }
+
+    /// Pass the running stream to change the source without stopping.
+    func present(for stream: SCStream? = nil) {
+        if let stream { picker.present(for: stream) } else { picker.present() }
+    }
+
+    func contentSharingPicker(_ picker: SCContentSharingPicker,
+                              didUpdateWith filter: SCContentFilter,
+                              for stream: SCStream?) {
+        DispatchQueue.main.async { self.onPick?(filter, stream) }
+    }
+
+    func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
+        DispatchQueue.main.async { self.onCancel?() }
+    }
+
+    func contentSharingPickerStartDidFailWithError(_ error: Error) {
+        DispatchQueue.main.async { self.onError?(error) }
+    }
+}</code></pre>
+
+<h3>Step 2: a capture target that carries the filter</h3>
+<p>In <code>CaptureTarget.swift</code>:</p>
+<pre><code>struct PickedContent: Equatable {
+    let filter: SCContentFilter
+    let title: String                    // "Safari — Trailer", for the UI
+    let windowID: CGWindowID?            // nil for a display
+    let processID: pid_t?
+    let bundleID: String?
+    let displayID: CGDirectDisplayID?
+
+    static func == (a: Self, b: Self) -&gt; Bool { a.filter === b.filter }
+}
+
+enum CaptureTarget: Equatable {
+    case automatic
+    case display(CGDirectDisplayID)
+    case window(CGWindowID?)
+    case picked(PickedContent)           // new
+}</code></pre>
+<p>Build <code>PickedContent</code> on the main thread when the picker returns: read <code>filter.style</code> and the three <code>included…</code> arrays, and turn an app choice into its main window as described above.</p>
+
+<h3>Step 3: start the stream from the filter</h3>
+<p>In <code>ScreenCaptureKitCaptureService.start()</code>, three things depend on the private <code>Selection</code> enum. Each needs a branch for <code>.picked</code>:</p>
+<ul>
+  <li><strong>Filter:</strong> use <code>picked.filter</code> instead of calling <code>makeFilter</code>.</li>
+  <li><strong>Size:</strong> <code>resolveCaptureSize</code> already uses <code>SCShareableContent.info(for: filter)</code>, which works for any filter. <code>captureAspect</code> reads the window frame; take it from the filter's <code>contentRect</code> instead.</li>
+  <li><strong>Tracking:</strong> set <code>trackedWindowID</code>, <code>trackedPID</code>, <code>trackedBundleID</code> or <code>trackedDisplayID</code> from the picked content. The overlay rectangle comes from each frame's <code>screenRect</code> attachment, which is the same for any filter.</li>
+</ul>
+<p>The follow logic then works unchanged: <code>retarget(to:)</code> switches the target to <code>.window(id)</code> and rebuilds a filter for the new window.</p>
+<p>To change source while running, call <code>present(for: stream)</code> and apply the result with <code>stream.updateContentFilter</code>, then update the tracked identifiers. That avoids a stop and start. The stream is private to the service today, so either expose a method for this or let the service own the picker callback.</p>
+
+<h3>Step 4: view controller and controls</h3>
+<ul>
+  <li><strong><code>MainViewController</code>:</strong> keep the last <code>PickedContent</code> and return it from <code>selectedCaptureTarget()</code>. Add a case in <code>outputDisplayID(for:)</code> that uses its display or window. Pressing Start with nothing chosen should open the picker and start when it returns.</li>
+  <li><strong><code>ControlPanelView</code>:</strong> replace the Mode control, the dropdown and the refresh button with one Source row: the chosen app's icon and title, and a <strong>Choose…</strong> button. Add "Choose Source…" to the menu-bar item so it can be changed while the overlay is up.</li>
+  <li><strong>Keep the old list for one release</strong> behind an "Other sources" disclosure. It is the fallback for anything the picker does not offer, and the <code>METALDUCK_AUTOSTART</code> debug path depends on it.</li>
+</ul>
+
+<h3>Step 5: permission</h3>
+<p><code>beginScaling</code> refuses to start unless <code>CGPreflightScreenCaptureAccess()</code> is true. Whether a picker-chosen filter can be captured without that broader grant should be tested on a Mac where MetalDuck has never been approved. If it works, skip the gate for picked content. The follow logic calls <code>CGWindowListCopyWindowInfo</code> for window bounds and owners, which is available without Screen Recording permission; only window titles are withheld.</p>
+
+<h3>Things to test</h3>
+<ul>
+  <li>A window that is full screen on another Space: does the picker list it? The current catalogue has a special case for these.</li>
+  <li>Entering and leaving full screen in a browser after picking, which exercises the follow logic from a picked start.</li>
+  <li>Picking a display while MetalDuck's window is on it. The current display filter excludes MetalDuck's own windows; a picker display filter may not, and the overlay must never capture itself.</li>
+  <li>Cancelling the picker, and picking while the overlay is running.</li>
+  <li>Two displays with different scale factors.</li>
+</ul>
+
+<h3>Size of the work</h3>
+<table>
+  <tr><th>Piece</th><th>Size</th><th>Risk</th></tr>
+  <tr><td>Picker wrapper and <code>PickedContent</code></td><td>Small</td><td>Low</td></tr>
+  <tr><td>Capture service starting from a filter</td><td>Medium</td><td>Medium: the display self-capture case and app choices</td></tr>
+  <tr><td>Source row, menu-bar item, start flow</td><td>Medium</td><td>Low</td></tr>
+  <tr><td>Changing source while running</td><td>Small</td><td>Medium</td></tr>
+  <tr><td>Remembering the source between launches</td><td>Small</td><td>Low</td></tr>
+</table>
+
+<!-- ===================================================================== -->
+<h2 id="order">Suggested order of work</h2>
+<ol>
+  <li><strong>One capture configuration</strong> (finding 1) and <strong>saving setting changes</strong> (finding 2). Both features store new settings, and neither works properly until these are fixed.</li>
+  <li><strong>Window picker.</strong> It is self-contained, removes finding 3, and gives the bundle identifier that per-app profiles would need.</li>
+  <li><strong>Resolution scaler, input side and renderer output size.</strong> This also removes finding 4 and gives dynamic resolution something useful to adjust.</li>
+  <li><strong>Overlay placement apart from the source,</strong> shipped with a clear note about the mouse.</li>
+  <li><strong>Cursor remapping,</strong> if upscaled games with menus matter to you.</li>
+  <li><strong>Tests, CI and signing</strong> alongside any of the above; the scale and rectangle maths in steps 3 and 4 are the natural first tests.</li>
+</ol>
+
+<h3>Open questions for you</h3>
+<ul>
+  <li>Is the main use video or games? It decides how soon cursor remapping matters.</li>
+  <li>Can the minimum system move to macOS 15.2? It makes the picker integration simpler.</li>
+  <li>Do you plan to sign with a Developer ID? It affects how permission prompts behave for the picker and for every update.</li>
+</ul>
+
+</main>
+</body>
+</html>

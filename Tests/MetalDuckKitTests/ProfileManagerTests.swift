@@ -74,6 +74,11 @@ import Testing
     }
 
     @Test func noBuiltInProfileOffersTheTemporalUpscaler() {
-        #expect(UpscalingAlgorithm.allCases.map(\.rawValue) == ["Native Linear", "MetalFX Spatial"])
+        #expect(UpscalingAlgorithm.allCases.map(\.rawValue) == ["Native Linear", "MetalFX Spatial", "RTX VSR 2×"])
+        // The neural upscaler is never a built-in default: it needs the user's own weights.
+        let builtIns = ProfileManager.shared.profiles.filter(\.isBuiltIn)
+        #expect(!builtIns.isEmpty)
+        #expect(builtIns.allSatisfy { $0.settings.upscalingAlgorithm != .rtxVSR })
+        #expect(builtIns.allSatisfy { $0.settings.neuralRendering == .off && $0.settings.frameGenerationEngine == .metalDuck })
     }
 }

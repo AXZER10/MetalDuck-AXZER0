@@ -528,7 +528,8 @@ final class ScreenCaptureKitCaptureService: NSObject, FrameCaptureService, @unch
             contentRect: CGRect(x: 0, y: 0, width: width, height: height),
             targetRect: targetRect,
             backingTexture: wrappedTexture,
-            startsNewShot: startsNewShot
+            startsNewShot: startsNewShot,
+            pixelBuffer: pixelBuffer
         )
 
         let now = ProcessInfo.processInfo.systemUptime

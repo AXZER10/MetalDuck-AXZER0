@@ -25,6 +25,24 @@ struct RendererStats {
     var inputSize: CGSize
     var outputSize: CGSize
     var effectiveScale: Float
+    /// What the neural stages did in the last second. Nil while none is on.
+    var neural: NeuralStats? = nil
+}
+
+struct NeuralStats: Equatable {
+    /// The stage that redraws each captured frame: "DLSS 5", "RTX VSR 2×", or both. Nil
+    /// when only frame generation runs.
+    var frameStage: String?
+    /// Redrawn frames that came back per second, and the average time one took.
+    var framesPerSecond: Double = 0
+    var frameMilliseconds: Double = 0
+    /// How far behind its capture a redrawn frame reaches the picture.
+    var frameLagMilliseconds: Double = 0
+    /// DLSS Frame Generation: on, the frames it built that were shown per second, and the
+    /// average time one pair took.
+    var generationOn = false
+    var generatedShownPerSecond: Double = 0
+    var pairMilliseconds: Double = 0
 }
 
 enum RendererCoordinatorError: LocalizedError {
@@ -54,6 +72,8 @@ final class RendererCoordinator: NSObject {
     var onError: ((Error) -> Void)?
     /// Called on the main thread when a session draws its first captured frame.
     var onFirstFrame: (@MainActor @Sendable () -> Void)?
+    /// What the neural stages are doing, for the status line. Called off the main thread.
+    var onNeuralStatus: (@Sendable (String) -> Void)?
 
     private let context: MetalContext
     private let captureService: FrameCaptureService
@@ -88,7 +108,38 @@ final class RendererCoordinator: NSObject {
         let flowFrame: VisionFlowProvider.FlowFrame?
         /// First frame after a cut: nothing is built between it and the frame before.
         let newShot: Bool
+        /// The capture's own key, which the neural stages report results against.
+        let stamp: Double
+        let stagedAt: CFTimeInterval
     }
+
+    /// The in-between frames the DLSS Frame Generation network built for one pair.
+    private struct GeneratedPair {
+        let olderStamp: Double
+        let newerStamp: Double
+        let textures: [MTLTexture]
+        /// Kept so the pool the pictures came from does not reuse them while they show.
+        let buffers: [CVPixelBuffer]
+    }
+
+    private let neuralStage = NeuralStage()
+    private var neuralPlan = NeuralPlan()
+    /// What the plan was made from, so it is only made again when one of them changes.
+    private var neuralPlanInputs: (RenderSettings, NeuralModels)?
+    private var neuralPlanCheckedAt: CFTimeInterval = 0
+    private var neuralTextureCache: CVMetalTextureCache?
+    /// How far behind its capture a frame comes back from the neural stages, smoothed.
+    private var neuralFrameLatency: Double = 0
+    /// How long after a frame is staged its in-between frames arrive, smoothed.
+    private var neuralGenerationLatency: Double = 0
+    private var generatedPairs: [GeneratedPair] = []
+    // Counted over the stats window, under the stats lock.
+    private var neuralFrameCounter = 0
+    private var neuralFrameTime: Double = 0
+    private var neuralPairCounter = 0
+    private var neuralPairTime: Double = 0
+    private var neuralShownCounter = 0
+    private var heldNeuralBuffers: [CVPixelBuffer] = []
 
     private static let stagingSlots = 5
     /// Longer gaps mean the source was idle; only the last stretch of them is interpolated.
@@ -175,6 +226,7 @@ final class RendererCoordinator: NSObject {
 
         configure(view: view)
         installCaptureCallbacks()
+        installNeuralCallbacks()
     }
 
     var isRunning: Bool {
@@ -235,7 +287,10 @@ final class RendererCoordinator: NSObject {
         renderLock.withLock {
             resetFrameState()
             frameGenerationEngine.reset()
+            neuralPlan = NeuralPlan()
+            neuralPlanInputs = nil
         }
+        neuralStage.stop()
         pauseDrawing()
     }
 
@@ -398,11 +453,29 @@ final class RendererCoordinator: NSObject {
     /// Stages a captured frame as soon as it arrives, on the capture queue. Its optical flow
     /// then starts up to a refresh sooner than when frames waited for the next draw, and
     /// output can trail capture by that much less.
+    ///
+    /// With DLSS 5 or RTX VSR on, the frame goes to the neural stages instead, and the
+    /// picture they make of it is staged when it comes back.
     private func ingest(frame: CapturedFrame, arrival: CFTimeInterval) {
         renderLock.lock()
         defer { renderLock.unlock() }
-        guard running, let commandBuffer = context.commandQueue.makeCommandBuffer() else { return }
+        guard running else { return }
         let settings = settingsStore.snapshot()
+        updateNeuralPlan(settings: settings)
+        if !neuralPlan.isIdle, let pixelBuffer = frame.pixelBuffer {
+            let taken = neuralStage.submit(
+                pixelBuffer: pixelBuffer,
+                source: NeuralSource(stamp: frame.stamp, startsNewShot: frame.startsNewShot, arrival: arrival)
+            )
+            if taken, neuralPlan.replacesFrames {
+                return
+            }
+        }
+        stage(frame: frame, arrival: arrival, settings: settings)
+    }
+
+    private func stage(frame: CapturedFrame, arrival: CFTimeInterval, settings: RenderSettings) {
+        guard let commandBuffer = context.commandQueue.makeCommandBuffer() else { return }
         if stageCurrentFrameTexture(
             commandBuffer: commandBuffer,
             frame: frame,
@@ -412,6 +485,142 @@ final class RendererCoordinator: NSObject {
             lastInputTexture = frame.texture
         }
         commandBuffer.commit()
+    }
+
+    /// Works out what the neural stages should run, when the settings or the model files
+    /// change. Called with the render lock held.
+    private func updateNeuralPlan(settings: RenderSettings) {
+        // Looking the files up touches the disk, so only when the settings changed or a
+        // second has passed (a model may have been prepared or chosen meanwhile).
+        let now = CACurrentMediaTime()
+        if let inputs = neuralPlanInputs, inputs.0 == settings, now - neuralPlanCheckedAt < 1 {
+            return
+        }
+        neuralPlanCheckedAt = now
+        let models = settingsStore.neuralModels
+        neuralPlanInputs = (settings, models)
+        let plan = NeuralPlan.make(settings: settings, models: models)
+        guard plan != neuralPlan else { return }
+        let wasReplacing = neuralPlan.replacesFrames
+        neuralPlan = plan
+        generatedPairs.removeAll()
+        neuralGenerationLatency = 0
+        if wasReplacing != plan.replacesFrames {
+            // Frames now arrive on a different schedule; start the ring again.
+            neuralFrameLatency = 0
+            bufferedFrames.removeAll()
+            presentationDelay = 0
+        }
+        neuralStage.apply(plan)
+        PipelineLog.shared.event("neural", "plan: \(plan.summary)\(plan.missing.isEmpty ? "" : " (\(plan.missing.joined(separator: "; ")))")")
+        if let problem = plan.missing.first {
+            onNeuralStatus?("\(problem). Choose it in Settings.")
+        } else if !plan.isIdle {
+            onNeuralStatus?("Loading \(plan.summary)…")
+        }
+    }
+
+    private func installNeuralCallbacks() {
+        neuralStage.onFrame = { [weak self] buffer, source, milliseconds, flow in
+            guard let self else { return }
+            self.renderLock.lock()
+            defer { self.renderLock.unlock() }
+            guard self.running, self.neuralPlan.replacesFrames,
+                  let (texture, backing) = self.wrapNeuralBuffer(buffer) else { return }
+            let latency = max(CACurrentMediaTime() - source.arrival, 0)
+            self.neuralFrameLatency = self.neuralFrameLatency == 0
+                ? latency
+                : self.neuralFrameLatency * 0.9 + latency * 0.1
+            PipelineLog.shared.noteTiming("neural frame", milliseconds: milliseconds)
+            self.statsLock.withLock {
+                self.neuralFrameCounter += 1
+                self.neuralFrameTime += milliseconds
+            }
+            PipelineLog.shared.noteTiming("neural frame behind capture", milliseconds: latency * 1000)
+            self.heldNeuralBuffers.append(buffer)
+            if self.heldNeuralBuffers.count > 3 {
+                self.heldNeuralBuffers.removeFirst(self.heldNeuralBuffers.count - 3)
+            }
+            let frame = CapturedFrame(
+                texture: texture,
+                timestamp: CMTime(seconds: source.stamp, preferredTimescale: 1_000_000_000),
+                contentRect: CGRect(x: 0, y: 0, width: texture.width, height: texture.height),
+                targetRect: .zero,
+                backingTexture: backing,
+                startsNewShot: source.startsNewShot,
+                sourceStamp: source.stamp,
+                sourceArrival: source.arrival,
+                neuralFlow: flow
+            )
+            self.stage(frame: frame, arrival: source.arrival, settings: self.settingsStore.snapshot())
+        }
+
+        neuralStage.onGenerated = { [weak self] buffers, olderStamp, newerStamp, milliseconds in
+            guard let self else { return }
+            self.renderLock.lock()
+            defer { self.renderLock.unlock() }
+            guard self.running, self.neuralPlan.generatesFrames else { return }
+            let textures = buffers.compactMap { self.wrapNeuralBuffer($0)?.0 }
+            guard textures.count == buffers.count, !textures.isEmpty else { return }
+            self.generatedPairs.append(GeneratedPair(
+                olderStamp: olderStamp, newerStamp: newerStamp, textures: textures, buffers: buffers
+            ))
+            if self.generatedPairs.count > Self.stagingSlots {
+                self.generatedPairs.removeFirst(self.generatedPairs.count - Self.stagingSlots)
+            }
+            PipelineLog.shared.noteTiming("neural in-betweens", milliseconds: milliseconds)
+            self.statsLock.withLock {
+                self.neuralPairCounter += 1
+                self.neuralPairTime += milliseconds
+            }
+            if let staged = self.bufferedFrames.last(where: { $0.stamp == newerStamp }) {
+                let latency = max(CACurrentMediaTime() - staged.stagedAt, 0)
+                self.neuralGenerationLatency = self.neuralGenerationLatency == 0
+                    ? latency
+                    : self.neuralGenerationLatency * 0.9 + latency * 0.1
+                PipelineLog.shared.noteTiming("neural in-betweens after frame", milliseconds: latency * 1000)
+            }
+        }
+
+        neuralStage.onStatus = { [weak self] message, failed in
+            PipelineLog.shared.event("neural", failed ? "stopped: \(message)" : message)
+            self?.onNeuralStatus?(failed ? "Neural stages stopped: \(message)" : message)
+        }
+    }
+
+    /// A picture from the neural stages as a texture. Called with the render lock held.
+    private func wrapNeuralBuffer(_ buffer: CVPixelBuffer) -> (MTLTexture, CVMetalTexture)? {
+        if neuralTextureCache == nil {
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, context.device, nil, &neuralTextureCache)
+        }
+        guard let cache = neuralTextureCache else { return nil }
+        var wrapped: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, buffer, nil, .bgra8Unorm,
+            CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &wrapped
+        )
+        guard status == kCVReturnSuccess, let wrapped, let texture = CVMetalTextureGetTexture(wrapped) else {
+            return nil
+        }
+        return (texture, wrapped)
+    }
+
+    /// The network's frame for the moment `t` between two staged frames, when it has one.
+    /// It builds frames at fixed steps (halves, thirds or quarters), so the nearest is used.
+    private func neuralGeneratedTexture(
+        older: BufferedFrame,
+        newer: BufferedFrame,
+        t: Float,
+        matching reference: MTLTexture
+    ) -> MTLTexture? {
+        guard let pair = generatedPairs.last(where: { $0.olderStamp == older.stamp && $0.newerStamp == newer.stamp }) else {
+            return nil
+        }
+        let steps = pair.textures.count + 1
+        let index = min(max(Int((t * Float(steps)).rounded()), 1), steps - 1) - 1
+        let texture = pair.textures[index]
+        guard texture.width == reference.width, texture.height == reference.height else { return nil }
+        return texture
     }
 
     private func resetFrameState() {
@@ -426,6 +635,11 @@ final class RendererCoordinator: NSObject {
         presentationDelay = 0
         lastShownFrameID = nil
         currentFrameTexture = nil
+        generatedPairs.removeAll()
+        heldNeuralBuffers.removeAll()
+        neuralFrameLatency = 0
+        neuralGenerationLatency = 0
+        neuralStage.reset()
         lastInputTexture = nil
         lastOutputTexture = nil
         lastEffectiveScale = 1.0
@@ -673,12 +887,21 @@ final class RendererCoordinator: NSObject {
             from: writeTexture,
             id: nextFrameID,
             time: time,
+            // A frame the neural stages redrew reaches here that much after its capture.
+            availableAt: time + (frame.sourceArrival.map { max(CACurrentMediaTime() - $0, 0) } ?? 0),
             commandBuffer: commandBuffer
         )
         if frame.startsNewShot {
             PipelineLog.shared.noteTiming("cuts between shots", milliseconds: 0)
-        } else if let flowFrame, let previousFlowFrame = bufferedFrames.last?.flowFrame {
-            frameGenerationEngine.requestFlow(previous: previousFlowFrame, next: flowFrame, after: commandBuffer)
+        } else if let flowFrame, let previousFrame = bufferedFrames.last, let previousFlowFrame = previousFrame.flowFrame {
+            // Flow the neural stages already computed for this very pair is used as it is.
+            let shared = frame.neuralFlow.map { flow in
+                flow.olderStamp == previousFrame.stamp
+                    && frameGenerationEngine.adoptFlow(flow, previous: previousFlowFrame, next: flowFrame, after: commandBuffer)
+            } ?? false
+            if !shared {
+                frameGenerationEngine.requestFlow(previous: previousFlowFrame, next: flowFrame, after: commandBuffer)
+            }
         }
 
         bufferedFrames.append(BufferedFrame(
@@ -686,7 +909,9 @@ final class RendererCoordinator: NSObject {
             id: nextFrameID,
             time: time,
             flowFrame: flowFrame,
-            newShot: frame.startsNewShot
+            newShot: frame.startsNewShot,
+            stamp: frame.stamp,
+            stagedAt: CACurrentMediaTime()
         ))
         if bufferedFrames.count > Self.stagingSlots {
             bufferedFrames.removeFirst(bufferedFrames.count - Self.stagingSlots)
@@ -812,7 +1037,8 @@ final class RendererCoordinator: NSObject {
             return (inputTexture, "identity", true)
         }
 
-        if settings.upscalingAlgorithm == .metalFXSpatial, ScalePlan.canUpscale(from: input, to: target) {
+        // RTX VSR has already doubled the picture; MetalFX covers the scale that is left.
+        if settings.upscalingAlgorithm != .nativeLinear, ScalePlan.canUpscale(from: input, to: target) {
             do {
                 try upscaler.encode(
                     commandBuffer: commandBuffer,
@@ -864,7 +1090,11 @@ final class RendererCoordinator: NSObject {
         // The frame is timed for when it reaches the screen, which is this far from now.
         // Those captures do not exist yet, so the delay also covers the lead.
         let lead = min(max(targetPresentTime - CACurrentMediaTime(), 0), 0.1)
-        let targetDelay = min(captureInterval + flowLatency + 0.004, captureInterval * Double(Self.stagingSlots - 2)) + lead
+        // The network's in-between frames take longer than flow; wait for whichever is used.
+        let generationLatency = neuralPlan.generatesFrames ? min(neuralGenerationLatency, 0.12) : 0
+        // Frames the neural stages redraw reach the ring this much after their capture.
+        let neuralLag = neuralPlan.replacesFrames ? min(neuralFrameLatency, 0.25) : 0
+        let targetDelay = min(captureInterval + max(flowLatency, generationLatency) + 0.004, captureInterval * Double(Self.stagingSlots - 2)) + lead + neuralLag
         // Any change in delay shows up as a change in speed, so it only drifts: up by at most
         // 3% of real time when frames are coming in late, down by 1% when there is room. A
         // jump, which the old rule made whenever the target moved 30 ms, is a visible skip.
@@ -909,6 +1139,13 @@ final class RendererCoordinator: NSObject {
             return presentCapturedFrame(newer) ?? (newerTexture, newerTexture, 0.0, false)
         }
         lastShownFrameID = nil
+
+        if neuralPlan.generatesFrames,
+           let generated = neuralGeneratedTexture(older: older, newer: newer, t: t, matching: olderTexture) {
+            PipelineLog.shared.notePresent(.neural(t: t))
+            statsLock.withLock { neuralShownCounter += 1 }
+            return (generated, generated, 0.0, true)
+        }
 
         switch frameGenerationEngine.attemptInterpolation(
             commandBuffer: commandBuffer,
@@ -1018,6 +1255,31 @@ final class RendererCoordinator: NSObject {
             let presentFPS = Double(presentFrameCounter) / elapsed
             let generatedFPS = Double(generatedFrameCounter) / elapsed
             let sourceFPS = Double(sourceFrameCounter) / elapsed
+            var neural: NeuralStats?
+            if !neuralPlan.isIdle {
+                var stages: [String] = []
+                if neuralPlan.rendering != nil {
+                    stages.append(
+                        (neuralPlan.divisor > 1 ? "DLSS 5 · 1/\(neuralPlan.divisor)" : neuralPlan.scale > 1 ? "DLSS 5 · 2×" : "DLSS 5")
+                            + (neuralPlan.alternateFrames ? " · alt" : "")
+                    )
+                }
+                if neuralPlan.superResolution != nil { stages.append("RTX VSR 2×") }
+                neural = NeuralStats(
+                    frameStage: stages.isEmpty ? nil : stages.joined(separator: " + "),
+                    framesPerSecond: Double(neuralFrameCounter) / elapsed,
+                    frameMilliseconds: neuralFrameCounter > 0 ? neuralFrameTime / Double(neuralFrameCounter) : 0,
+                    frameLagMilliseconds: neuralFrameLatency * 1000,
+                    generationOn: neuralPlan.generatesFrames,
+                    generatedShownPerSecond: Double(neuralShownCounter) / elapsed,
+                    pairMilliseconds: neuralPairCounter > 0 ? neuralPairTime / Double(neuralPairCounter) : 0
+                )
+            }
+            neuralFrameCounter = 0
+            neuralFrameTime = 0
+            neuralPairCounter = 0
+            neuralPairTime = 0
+            neuralShownCounter = 0
             sourceFrameCounter = 0
             rawCaptureFrameCounter = 0
             presentFrameCounter = 0
@@ -1034,7 +1296,8 @@ final class RendererCoordinator: NSObject {
                 generatedFPS: generatedFPS,
                 inputSize: CGSize(width: inputTexture.width, height: inputTexture.height),
                 outputSize: CGSize(width: outputTexture.width, height: outputTexture.height),
-                effectiveScale: effectiveScale
+                effectiveScale: effectiveScale,
+                neural: neural
             ))
 
             return
@@ -1130,12 +1393,12 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
         let aspectMode = settings.effectiveAspectMode
         // Over the source the overlay may show only part of the picture; elsewhere all of it.
         let crop = settings.effectivePlacement == .overSource ? sourceCrop : OverlayPlan.wholePicture
-        let target = ScalePlan.renderSize(
+        let target = settings.limitedOutput(ScalePlan.renderSize(
             input: inputPixels,
             requested: settings.requestedOutput,
             drawable: ScalePlan.drawable(drawablePixels, showing: crop),
             aspect: aspectMode
-        )
+        ))
         lastEffectiveScale = Float(target.width) / Float(max(inputPixels.width, 1))
 
         let primaryUpscale = upscaleIfNeeded(

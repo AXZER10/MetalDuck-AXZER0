@@ -269,6 +269,12 @@ final class MainViewController: NSViewController {
             }
         }
 
+        renderer.onNeuralStatus = { [weak self] message in
+            DispatchQueue.main.async {
+                self?.controlPanel.setStatus(message)
+            }
+        }
+
         renderer.onFirstFrame = { [weak self] in
             self?.overlayController.revealPicture()
         }
@@ -816,7 +822,7 @@ extension MainViewController: ControlPanelViewDelegate {
         updateRenderSettings { settings in
             settings.upscalingAlgorithm = algorithm
         }
-        panel.setStatus("Upscaling: \(algorithm.rawValue)")
+        panel.setStatus(neuralStatus(for: "Upscaling: \(algorithm.rawValue)", needs: algorithm == .rtxVSR ? .superResolution : nil))
     }
 
     func controlPanel(_ panel: ControlPanelView, didChangeResolutionMode mode: ResolutionMode) {
@@ -958,6 +964,99 @@ extension MainViewController: ControlPanelViewDelegate {
             settings.targetPresentationFPS = capture * mode.multiplier
         }
         panel.setStatus(outputTargetStatus())
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeFrameGenerationEngine value: FrameGenerationEngine) {
+        updateRenderSettings { settings in
+            settings.frameGenerationEngine = value
+        }
+        panel.setStatus(neuralStatus(for: value.rawValue, needs: value == .dlss ? .frameGeneration : nil))
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralRendering value: NeuralRendering) {
+        updateRenderSettings { settings in
+            settings.neuralRendering = value
+        }
+        // DLSS 5 captures small unless Manual says otherwise.
+        syncInputResolution()
+        panel.setStatus(neuralStatus(for: "Neural rendering: \(value.rawValue)", needs: value == .dlss5 ? .rendering : nil))
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralIntensity value: Float) {
+        updateRenderSettings(syncUI: false) { settings in
+            settings.neuralIntensity = value
+        }
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralDetail value: Float) {
+        updateRenderSettings(syncUI: false) { settings in
+            settings.neuralDetail = value
+        }
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralResolution value: NeuralResolution) {
+        updateRenderSettings { settings in
+            settings.neuralResolution = value
+        }
+        // Full captures smaller than Half and Third do.
+        syncInputResolution()
+        panel.setStatus("DLSS 5 network size: \(value.rawValue)")
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralTone value: Float) {
+        updateRenderSettings(syncUI: false) { settings in
+            settings.neuralTone = value
+        }
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralStructure value: Float) {
+        updateRenderSettings(syncUI: false) { settings in
+            settings.neuralStructure = value
+        }
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralCadence value: NeuralCadence) {
+        updateRenderSettings { settings in
+            settings.neuralCadence = value
+        }
+        panel.setStatus("DLSS 5 network: \(value.rawValue.lowercased())")
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralLook value: NeuralLook) {
+        updateRenderSettings { settings in
+            settings.neuralLook = value
+        }
+        panel.setStatus("DLSS 5 look: \(value.rawValue)")
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didChangeNeuralColour value: Float) {
+        updateRenderSettings(syncUI: false) { settings in
+            settings.neuralColour = value
+        }
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didToggleNeuralSplitView enabled: Bool) {
+        updateRenderSettings { settings in
+            settings.neuralSplitView = enabled
+        }
+        panel.setStatus(enabled ? "Compare: capture on the left, DLSS 5 on the right" : "Compare: Off")
+    }
+
+    func controlPanel(_ panel: ControlPanelView, didToggleNeuralTemporal enabled: Bool) {
+        updateRenderSettings { settings in
+            settings.neuralTemporal = enabled
+        }
+        panel.setStatus("DLSS 5 temporal: \(enabled ? "On" : "Off")")
+    }
+
+    /// The status line for a neural option: what it needs when it cannot run yet.
+    private func neuralStatus(for title: String, needs kind: NeuralModels.Kind?) -> String {
+        guard let kind else { return title }
+        guard NeuralStage.isAvailable else { return "\(title): not in this build" }
+        guard NeuralModels.url(settingsStore.neuralModels[kind], as: kind) != nil else {
+            return "\(title): choose its file in Settings first"
+        }
+        return title
     }
 
     func controlPanel(_ panel: ControlPanelView, didChangeArtifactGuard value: ArtifactGuard) {

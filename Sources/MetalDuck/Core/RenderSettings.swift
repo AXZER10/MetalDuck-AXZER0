@@ -5,6 +5,9 @@ import AppKit
 enum UpscalingAlgorithm: String, Codable, Equatable, CaseIterable {
     case nativeLinear = "Native Linear"
     case metalFXSpatial = "MetalFX Spatial"
+    /// RTX Video Super Resolution doubles the picture off the render thread; MetalFX
+    /// Spatial covers whatever scale is left. Needs weights chosen in Settings.
+    case rtxVSR = "RTX VSR 2×"
 
     /// Profiles saved before 1.4 may say "MetalFX Temporal". That option always ran the
     /// spatial scaler (a temporal one needs depth and motion a screen capture does not
@@ -34,6 +37,68 @@ enum FrameGenerationMode: String, Codable, Equatable, CaseIterable {
     }
 
     var title: String { "\(multiplier)×" }
+}
+
+/// What builds the frames between two captures.
+enum FrameGenerationEngine: String, Codable, Equatable, CaseIterable {
+    /// MetalDuck's own: optical flow and a warp, at any moment between the two frames.
+    case metalDuck = "MetalDuck Flow"
+    /// NVIDIA's DLSS Frame Generation network, run through MLX-DLSS from weights chosen in
+    /// Settings. Pairs it has not finished in time fall back to MetalDuck's own.
+    case dlss = "DLSS Frame Gen"
+}
+
+/// A network that redraws each captured frame before anything else happens to it.
+enum NeuralRendering: String, Codable, Equatable, CaseIterable {
+    case off = "Off"
+    /// NVIDIA's DLSS 5 neural rendering, run through MLX-DLSS from a model chosen in Settings.
+    case dlss5 = "DLSS 5"
+}
+
+/// The size DLSS 5 reads the capture at. Below Full, what it changed is laid back over the
+/// full-size capture, so the picture keeps its sharpness and the network costs far less.
+enum NeuralResolution: String, Codable, Equatable, CaseIterable {
+    /// The network reads the capture enlarged to twice its size per side: four times the
+    /// work of Full. For small captures in which faces and cloth are small.
+    case double = "2×"
+    case full = "Full"
+    case half = "Half"
+    case third = "Third"
+
+    /// The capture's sides are divided by this for the network.
+    var divisor: Int {
+        switch self {
+        case .double, .full: return 1
+        case .half: return 2
+        case .third: return 3
+        }
+    }
+
+    /// The network reads the capture enlarged by this per side.
+    var scale: Float { self == .double ? 2 : 1 }
+}
+
+/// How often DLSS 5's network runs.
+enum NeuralCadence: String, Codable, Equatable, CaseIterable {
+    case everyFrame = "Every frame"
+    /// On every other captured frame. The frames between reuse what it changed last time,
+    /// moved along the optical flow: nearly half the work, at some cost in fast motion.
+    case alternate = "Every 2nd"
+}
+
+/// MLX-DLSS's looks for DLSS 5.
+enum NeuralLook: String, Codable, Equatable, CaseIterable {
+    /// The strongest: the community's "Default".
+    case standard = "Standard"
+    /// Gentler.
+    case natural = "Natural"
+    /// Film-oriented.
+    case cinematic = "Cinematic"
+    /// Tone and structure off: what is left is the network's base change.
+    case neutral = "Neutral"
+
+    /// The name MLX-DLSS knows it by.
+    var identifier: String { rawValue.lowercased() }
 }
 
 /// What frame generation does with frame pairs whose motion it cannot follow (fast action,
@@ -84,6 +149,25 @@ struct RenderSettings: Codable, Equatable {
     var frameGenerationEnabled: Bool
     var frameGenerationMode: FrameGenerationMode
     var artifactGuard: ArtifactGuard
+    var frameGenerationEngine: FrameGenerationEngine
+    var neuralRendering: NeuralRendering
+    /// DLSS 5: overall strength, 0...2. Zero shows the source's own colours.
+    var neuralIntensity: Float
+    /// DLSS 5: strength of fine changes, 0...4.
+    var neuralDetail: Float
+    /// DLSS 5: keep history between frames. Off skips its optical flow and may flicker.
+    var neuralTemporal: Bool
+    var neuralResolution: NeuralResolution
+    var neuralLook: NeuralLook
+    /// DLSS 5: strength of broad colour changes, 0...2.
+    var neuralColour: Float
+    /// DLSS 5: left half of the picture untouched, for comparing.
+    var neuralSplitView: Bool
+    var neuralCadence: NeuralCadence
+    /// DLSS 5's own two controls, 0...1: Tone is lighting and colour, Structure is
+    /// occlusion, reflections and the scattering that makes skin and cloth read as real.
+    var neuralTone: Float
+    var neuralStructure: Float
 
     init(
         upscalingAlgorithm: UpscalingAlgorithm = .metalFXSpatial,
@@ -100,7 +184,19 @@ struct RenderSettings: Codable, Equatable {
         targetPresentationFPS: Int = 120,
         frameGenerationEnabled: Bool = true,
         frameGenerationMode: FrameGenerationMode = .x4,
-        artifactGuard: ArtifactGuard = .balanced
+        artifactGuard: ArtifactGuard = .balanced,
+        frameGenerationEngine: FrameGenerationEngine = .metalDuck,
+        neuralRendering: NeuralRendering = .off,
+        neuralIntensity: Float = 1,
+        neuralDetail: Float = 1,
+        neuralTemporal: Bool = true,
+        neuralResolution: NeuralResolution = .half,
+        neuralLook: NeuralLook = .standard,
+        neuralColour: Float = 1,
+        neuralSplitView: Bool = false,
+        neuralCadence: NeuralCadence = .everyFrame,
+        neuralTone: Float = 1,
+        neuralStructure: Float = 1
     ) {
         self.upscalingAlgorithm = upscalingAlgorithm
         self.resolutionMode = resolutionMode
@@ -117,12 +213,60 @@ struct RenderSettings: Codable, Equatable {
         self.frameGenerationEnabled = frameGenerationEnabled
         self.frameGenerationMode = frameGenerationMode
         self.artifactGuard = artifactGuard
+        self.frameGenerationEngine = frameGenerationEngine
+        self.neuralRendering = neuralRendering
+        self.neuralIntensity = neuralIntensity
+        self.neuralDetail = neuralDetail
+        self.neuralTemporal = neuralTemporal
+        self.neuralResolution = neuralResolution
+        self.neuralLook = neuralLook
+        self.neuralColour = neuralColour
+        self.neuralSplitView = neuralSplitView
+        self.neuralCadence = neuralCadence
+        self.neuralTone = neuralTone
+        self.neuralStructure = neuralStructure
+    }
+
+    /// The size DLSS 5 captures inside at Full network size, unless Manual says otherwise.
+    /// At Half and Third it captures inside `neuralOutputLimit` and reads a reduced copy.
+    static let neuralInput = PixelSize(width: 1280, height: 720)
+    /// At 2× the network reads four times the pixels it is given, so it is given fewer.
+    static let neuralDoubleInput = PixelSize(width: 960, height: 540)
+    /// With DLSS 5 on, the scaler renders inside this size unless Manual says otherwise,
+    /// and the overlay stretches the result. Scaling a 720p picture to a 4K-class window
+    /// costs GPU time DLSS 5 needs, for detail the picture does not have.
+    static let neuralOutputLimit = PixelSize(width: 1920, height: 1080)
+
+    /// The largest size the scaler may render to, when the settings set one.
+    var outputLimit: PixelSize? {
+        neuralRendering == .dlss5 && resolutionMode != .manual ? Self.neuralOutputLimit : nil
+    }
+
+    /// `size` shrunk, in its own shape, to fit inside `outputLimit`.
+    func limitedOutput(_ size: PixelSize) -> PixelSize {
+        guard let limit = outputLimit, size.width > limit.width || size.height > limit.height else { return size }
+        let scale = min(Double(limit.width) / Double(size.width), Double(limit.height) / Double(size.height))
+        return PixelSize(
+            width: max(1, Int((Double(size.width) * scale).rounded())),
+            height: max(1, Int((Double(size.height) * scale).rounded()))
+        )
     }
 
     var manualResolution: Bool { resolutionMode == .manual }
 
     /// The capture size these settings ask for: nil in Automatic.
     var requestedInput: PixelSize? {
+        // DLSS 5 costs tens of milliseconds per megapixel. At a window's own size it would
+        // take most of a second per frame, so Auto and Native capture inside a small size
+        // instead and the scaler brings the picture back up. Manual stays the user's call.
+        if neuralRendering == .dlss5, resolutionMode != .manual {
+            // A reduced network leaves room to capture more, and that is what is shown.
+            switch neuralResolution {
+            case .double: return Self.neuralDoubleInput
+            case .full: return Self.neuralInput
+            case .half, .third: return Self.neuralOutputLimit
+            }
+        }
         switch resolutionMode {
         case .automatic: return nil
         case .native: return ScalePlan.nativeInput
@@ -144,6 +288,9 @@ struct RenderSettings: Codable, Equatable {
         case samplingMode, sharpness
         case dynamicResolutionEnabled, dynamicScaleMinimum, dynamicScaleMaximum
         case targetPresentationFPS, frameGenerationEnabled, frameGenerationMode, artifactGuard
+        case frameGenerationEngine, neuralRendering, neuralIntensity, neuralDetail, neuralTemporal
+        case neuralResolution, neuralLook, neuralColour, neuralSplitView, neuralCadence
+        case neuralTone, neuralStructure
     }
 
     /// Profiles saved by older versions lack the newer keys and load with the defaults:
@@ -168,6 +315,19 @@ struct RenderSettings: Codable, Equatable {
         frameGenerationEnabled = try container.decode(Bool.self, forKey: .frameGenerationEnabled)
         frameGenerationMode = try container.decode(FrameGenerationMode.self, forKey: .frameGenerationMode)
         artifactGuard = try container.decodeIfPresent(ArtifactGuard.self, forKey: .artifactGuard) ?? .balanced
+        // The neural options arrived together; older profiles keep MetalDuck's own pipeline.
+        frameGenerationEngine = try container.decodeIfPresent(FrameGenerationEngine.self, forKey: .frameGenerationEngine) ?? defaults.frameGenerationEngine
+        neuralRendering = try container.decodeIfPresent(NeuralRendering.self, forKey: .neuralRendering) ?? defaults.neuralRendering
+        neuralIntensity = try container.decodeIfPresent(Float.self, forKey: .neuralIntensity) ?? defaults.neuralIntensity
+        neuralDetail = try container.decodeIfPresent(Float.self, forKey: .neuralDetail) ?? defaults.neuralDetail
+        neuralTemporal = try container.decodeIfPresent(Bool.self, forKey: .neuralTemporal) ?? defaults.neuralTemporal
+        neuralResolution = try container.decodeIfPresent(NeuralResolution.self, forKey: .neuralResolution) ?? defaults.neuralResolution
+        neuralLook = try container.decodeIfPresent(NeuralLook.self, forKey: .neuralLook) ?? defaults.neuralLook
+        neuralColour = try container.decodeIfPresent(Float.self, forKey: .neuralColour) ?? defaults.neuralColour
+        neuralSplitView = try container.decodeIfPresent(Bool.self, forKey: .neuralSplitView) ?? defaults.neuralSplitView
+        neuralCadence = try container.decodeIfPresent(NeuralCadence.self, forKey: .neuralCadence) ?? defaults.neuralCadence
+        neuralTone = try container.decodeIfPresent(Float.self, forKey: .neuralTone) ?? defaults.neuralTone
+        neuralStructure = try container.decodeIfPresent(Float.self, forKey: .neuralStructure) ?? defaults.neuralStructure
     }
 }
 
@@ -230,6 +390,100 @@ struct ShortcutSettings: Codable, Equatable {
 
 
 
+/// Where the user's prepared model files are. Kept per machine, outside profiles: the files
+/// are the user's own, extracted from their NVIDIA libraries, and never ship with the app.
+struct NeuralModels: Codable, Equatable {
+    /// DLSS 5 neural rendering: a `.dlssmodel` package.
+    var rendering: String?
+    /// DLSS Frame Generation: `framegen.safetensors`.
+    var frameGeneration: String?
+    /// RTX Video Super Resolution: `vsr.safetensors`.
+    var superResolution: String?
+
+    static let defaultsKey = "com.metalduck.neuralModels"
+
+    enum Kind: CaseIterable {
+        case rendering, frameGeneration, superResolution
+
+        /// The names `mlxdlss-weights` gives its output, best first.
+        var defaultNames: [String] {
+            switch self {
+            case .rendering: return ["NeuralRendering-Small.dlssmodel", "NeuralRendering.dlssmodel"]
+            case .frameGeneration: return ["framegen.safetensors"]
+            case .superResolution: return ["vsr.safetensors"]
+            }
+        }
+    }
+
+    /// Where prepared models are looked for when none has been chosen.
+    static var defaultFolder: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MetalDuck/NeuralModels", isDirectory: true)
+    }
+
+    subscript(kind: Kind) -> String? {
+        get {
+            switch kind {
+            case .rendering: return rendering
+            case .frameGeneration: return frameGeneration
+            case .superResolution: return superResolution
+            }
+        }
+        set {
+            switch kind {
+            case .rendering: rendering = newValue
+            case .frameGeneration: frameGeneration = newValue
+            case .superResolution: superResolution = newValue
+            }
+        }
+    }
+
+    /// Why a path cannot be used for `kind`, or nil when it can. The usual mistake is
+    /// choosing the NVIDIA library itself instead of the model extracted from it.
+    static func problem(with path: String?, as kind: Kind) -> String? {
+        guard let path, !path.isEmpty else { return "No file chosen." }
+        var isDirectory = ObjCBool(false)
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
+            return "The file is no longer there."
+        }
+        let name = (path as NSString).lastPathComponent
+        let ext = (path as NSString).pathExtension.lowercased()
+        if ["dll", "so", "exe"].contains(ext) || name.contains(".so.") {
+            return "\(name) is the NVIDIA library itself. MetalDuck needs the model extracted from it with mlxdlss-weights: \(kind.defaultNames.last!)."
+        }
+        switch kind {
+        case .rendering:
+            guard isDirectory.boolValue,
+                  FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent("manifest.json")) else {
+                return "DLSS 5 needs a .dlssmodel package: a folder with a manifest.json inside."
+            }
+        case .frameGeneration, .superResolution:
+            guard !isDirectory.boolValue, ext == "safetensors" else {
+                return "This needs a .safetensors file: \(kind.defaultNames[0])."
+            }
+        }
+        return nil
+    }
+
+    static func url(_ path: String?, as kind: Kind) -> URL? {
+        guard let path, problem(with: path, as: kind) == nil else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    /// The same choices, with anything unset or unusable replaced by a prepared model
+    /// from the default folder when one is there.
+    func resolved(lookingIn folder: URL = NeuralModels.defaultFolder) -> NeuralModels {
+        var result = self
+        for kind in Kind.allCases where NeuralModels.url(self[kind], as: kind) == nil {
+            let found = kind.defaultNames
+                .map { folder.appendingPathComponent($0).path }
+                .first { NeuralModels.problem(with: $0, as: kind) == nil }
+            if let found { result[kind] = found }
+        }
+        return result
+    }
+}
+
 final class SettingsStore {
     private let lock = NSLock()
     private var settings = RenderSettings()
@@ -242,6 +496,31 @@ final class SettingsStore {
         return ShortcutSettings()
     }()
 
+
+    private var models: NeuralModels = {
+        if let data = UserDefaults.standard.data(forKey: NeuralModels.defaultsKey),
+           let saved = try? JSONDecoder().decode(NeuralModels.self, from: data) {
+            return saved
+        }
+        return NeuralModels()
+    }()
+
+    var neuralModels: NeuralModels {
+        get {
+            lock.lock()
+            let stored = models
+            lock.unlock()
+            return stored.resolved()
+        }
+        set {
+            lock.lock()
+            models = newValue
+            lock.unlock()
+            if let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: NeuralModels.defaultsKey)
+            }
+        }
+    }
 
     func snapshot() -> RenderSettings {
         lock.lock()

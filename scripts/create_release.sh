@@ -20,7 +20,7 @@ fi
 echo "Building release binary..."
 SDKROOT="$SDKROOT_PATH" swift build -c release
 
-BIN_DIR="$ROOT_DIR/.build/release"
+BIN_DIR="$(SDKROOT="$SDKROOT_PATH" swift build -c release --show-bin-path)"
 PRODUCT_BIN="$BIN_DIR/MetalDuck"
 BUNDLE_DIR="$BIN_DIR/MetalDuck_MetalDuckKit.bundle"
 ICON_FILE="$ROOT_DIR/Sources/MetalDuck/Assets/AppIcon.icns"
@@ -48,6 +48,17 @@ cp "$PRODUCT_BIN" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 if [[ -d "$BUNDLE_DIR" ]]; then
   cp -R "$BUNDLE_DIR" "$RESOURCES_DIR/"
+fi
+# The neural stages run on MLX, which loads its precompiled Metal kernels from a file
+# beside the binary. A build made with METALDUCK_NEURAL=0 has none, and needs none.
+MLX_METALLIB="$BIN_DIR/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"
+if [[ -f "$MLX_METALLIB" ]]; then
+  cp "$MLX_METALLIB" "$MACOS_DIR/mlx.metallib"
+elif [[ "${METALDUCK_NEURAL:-1}" != "0" ]]; then
+  echo "MLX's Metal library was not built: $MLX_METALLIB" >&2
+  echo "Install the Metal Toolchain (xcodebuild -downloadComponent MetalToolchain)," >&2
+  echo "or build without the neural stages: METALDUCK_NEURAL=0 bash scripts/create_release.sh" >&2
+  exit 1
 fi
 if [[ -f "$ICON_FILE" ]]; then
   echo "Found icon at $ICON_FILE, copying to $RESOURCES_DIR/AppIcon.icns"

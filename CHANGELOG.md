@@ -7,6 +7,14 @@ All notable changes to the MetalDuck project will be documented in this file.
 Not yet run end to end: this version builds and its tests pass, but the picker, the manual resolution controls and the placements still need trying on real windows before release.
 
 ### Added
+- **Neural options, all off by default (experimental).** DLSS 5 neural rendering (Neural Rendering › Model), DLSS Frame Generation (Frame Generation › Engine) and RTX VSR 2× (Scaling › Upscaler) run through MLX-DLSS from model files you prepare yourself and choose in Settings › Neural models. Nothing existing is replaced: MetalDuck Flow, MetalFX Spatial and Native Linear are still there and still the defaults. The plumbing is tested with stand-in weights; no neural option has been run on a live capture yet, and DLSS 5 has not been run with a real model. See `docs/NEURAL.md`.
+- **DLSS 5 at a reduced network size.** Network size (Full, Half, Third) lets DLSS 5 read a reduced copy and lays what it changed over the full-size capture. Half is the default: 26 ms instead of 62 ms per frame on a 1080p capture (small network, M5 Pro), with the capture's own sharpness kept.
+- **DLSS 5 shares its optical flow with frame generation**, so Temporal no longer means computing flow twice.
+- **DLSS 5 Look, Colour and Compare.** Four looks, a colour strength, and a split view with the untouched capture on the left.
+- **DLSS 5 readies the next frame while the network works on the current one**, so the optical flow for Temporal overlaps the network instead of waiting for it.
+- **DLSS 5 Network rate.** Every 2nd runs the network on every other frame and carries its change to the frames between along the optical flow: 67 instead of 48 frames a second in one test (small network, M5 Pro, Half size, Temporal off). Off by default.
+- **DLSS 5 Tone and Structure**, the network's own lighting and surface controls (0 to 1), and a **2× network size** that gives it the capture enlarged.
+- **Neural rows in the stats overlay**: rate and time per frame for DLSS 5 and DLSS Frame Gen, and how far behind capture the picture runs.
 - **Choose the source in the macOS picker.** The Choose button opens the system's own window, app and display picker. Choosing an app scales its main window. Choosing again while scaling runs switches the source without stopping. Start with nothing chosen opens the picker first, and the last app and window are remembered.
 - **Native resolution: frame generation without scaling.** Native captures the source at its own size and skips the scaler, so the picture is as sharp as the source. The Anime and Video profiles now use it. Auto still captures within about 1920×1080 worth of pixels and scales up, which is cheaper and softer on a large window; Games keeps Auto.
 - **Manual input and output resolution.** Manual takes an input size, which the source is captured and processed at, and an output size, which the picture is scaled to, both in pixels, with presets. Aspect chooses between bars, cropping and stretching when the shapes differ.
@@ -22,6 +30,7 @@ Not yet run end to end: this version builds and its tests pass, but the picker, 
 - `scripts/create_release.sh` signs with the hardened runtime and notarizes when given a Developer ID and a notary profile.
 
 ### Fixed
+- With DLSS 5 or RTX VSR on, the wait for optical flow was counted from a frame's capture, which already included the time the neural stages took, so that time was added to the output delay twice (up to 50 ms).
 - **A profile's capture settings did not reach the stream.** The capture rate, queue depth and cursor setting only took effect after one of those controls was moved, and the capture size changed when one was. There is now one capture configuration, applied whenever a profile is picked and before each start.
 - **Setting changes were not saved.** Changes to your own profiles are now saved as you make them. A changed built-in profile is marked, and `+` saves what is on screen.
 - **Refresh changed the selected window.** The lists keep the selection by identifier and no longer jump to a browser window.

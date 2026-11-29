@@ -58,6 +58,8 @@ final class PipelineLog: @unchecked Sendable {
         case passthrough
         case flow(t: Float, flowWidth: Int, flowHeight: Int, flowFrameID: UInt64, latestCaptureID: UInt64)
         case blend(t: Float, reason: String)
+        /// An in-between frame from the DLSS Frame Generation network.
+        case neural(t: Float)
         case repeated
     }
 
@@ -484,6 +486,10 @@ final class PipelineLog: @unchecked Sendable {
             presentBlend += 1
             lastBlendT = Double(t)
             blendReasonCounts[reason, default: 0] += 1
+        case .neural(let t):
+            // Counted with the motion-compensated frames: both are built, not mixed.
+            presentFlow += 1
+            lastFlowT = Double(t)
         case .repeated:
             presentRepeated += 1
         }
@@ -983,6 +989,8 @@ final class PipelineLog: @unchecked Sendable {
             return "flow"
         case .blend:
             return "blend"
+        case .neural:
+            return "neural"
         }
     }
 
@@ -992,6 +1000,8 @@ final class PipelineLog: @unchecked Sendable {
             return "New frames are motion-compensated warps."
         case "blend":
             return "New frames are linear mixes, not optical-flow warps."
+        case "neural":
+            return "New frames come from the DLSS Frame Generation network."
         case "passthrough":
             return "New frames are the captured image itself."
         default:

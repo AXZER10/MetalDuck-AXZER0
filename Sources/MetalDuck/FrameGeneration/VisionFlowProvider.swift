@@ -21,6 +21,10 @@ final class VisionFlowProvider: @unchecked Sendable {
         fileprivate let metalTexture: CVMetalTexture
         let id: UInt64
         let time: CFTimeInterval
+        /// When the frame could first be worked on: its capture time, or later for a frame
+        /// the neural stages redrew. The wait for flow is counted from here, because the
+        /// time the neural stages took is already part of the output delay.
+        let availableAt: CFTimeInterval
     }
 
     /// Vectors between two captures, in pixels of the flow texture once multiplied by `gain`.
@@ -104,12 +108,45 @@ final class VisionFlowProvider: @unchecked Sendable {
         }
     }
 
+    /// Takes flow that was computed elsewhere for exactly this pair (the neural stages
+    /// compute it for their own history), so it is not computed a second time here.
+    /// The buffers are Vision's own: two half-float channels, vectors in pixels.
+    func adopt(forward: CVPixelBuffer, backward: CVPixelBuffer, previousID: UInt64, nextID: UInt64) -> Bool {
+        guard revision == VNGenerateOpticalFlowRequestRevision1,
+              case .success(let forwardTexture) = flowTexture(for: forward),
+              case .success(let backwardTexture) = flowTexture(for: backward) else { return false }
+        let result = FlowResult(
+            forward: forwardTexture.0,
+            backward: backwardTexture.0,
+            gain: gain,
+            previousID: previousID,
+            nextID: nextID,
+            backing: forwardTexture.1 + backwardTexture.1
+        )
+        os_unfair_lock_lock(&lock)
+        results.append(result)
+        if results.count > Self.keptResults {
+            results.removeFirst(results.count - Self.keptResults)
+        }
+        // The flow is there the moment the frame is; output need not wait for it.
+        recentReadyLatencies.append(0.001)
+        if recentReadyLatencies.count > 24 {
+            recentReadyLatencies.removeFirst(recentReadyLatencies.count - 24)
+        }
+        let sorted = recentReadyLatencies.sorted()
+        readyLatency = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.9))]
+        os_unfair_lock_unlock(&lock)
+        PipelineLog.shared.noteTiming("flow shared by neural stages", milliseconds: 0)
+        return true
+    }
+
     /// Downscales `texture` into a Vision-ready buffer as part of `commandBuffer`.
     /// The buffer holds valid pixels once the command buffer completes.
     func encodeFlowFrame(
         from texture: MTLTexture,
         id: UInt64,
         time: CFTimeInterval,
+        availableAt: CFTimeInterval,
         commandBuffer: MTLCommandBuffer
     ) -> FlowFrame? {
         let scale = min(1.0, Self.maxDimension / Double(max(texture.width, texture.height)))
@@ -131,7 +168,7 @@ final class VisionFlowProvider: @unchecked Sendable {
               let target = CVMetalTextureGetTexture(cvTexture) else { return nil }
 
         scaler.encode(commandBuffer: commandBuffer, sourceTexture: texture, destinationTexture: target)
-        let frame = FlowFrame(pixelBuffer: pixelBuffer, metalTexture: cvTexture, id: id, time: time)
+        let frame = FlowFrame(pixelBuffer: pixelBuffer, metalTexture: cvTexture, id: id, time: time, availableAt: availableAt)
         commandBuffer.addCompletedHandler { _ in
             withExtendedLifetime(frame) {}
         }
@@ -185,7 +222,7 @@ final class VisionFlowProvider: @unchecked Sendable {
                     if self.results.count > Self.keptResults {
                         self.results.removeFirst(self.results.count - Self.keptResults)
                     }
-                    let latency = finished - next.time
+                    let latency = finished - next.availableAt
                     if latency > 0, latency < 0.5 {
                         // A high percentile, not the average: output waits this long, and a
                         // pair that comes in later than that is drawn without its own flow.
@@ -276,7 +313,11 @@ final class VisionFlowProvider: @unchecked Sendable {
         guard let flowBuffer = request.results?.first?.pixelBuffer else {
             return .failure(FlowFailure(reason: "VNGenerateOpticalFlowRequest returned no vectors"))
         }
+        return flowTexture(for: flowBuffer)
+    }
 
+    /// Vision's flow buffer as a texture the shaders can read.
+    private func flowTexture(for flowBuffer: CVPixelBuffer) -> Result<(MTLTexture, [AnyObject]), FlowFailure> {
         let width = CVPixelBufferGetWidth(flowBuffer)
         let height = CVPixelBufferGetHeight(flowBuffer)
 

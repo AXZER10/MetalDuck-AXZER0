@@ -141,11 +141,14 @@ final class MetalFXFrameGenerationEngine {
         from texture: MTLTexture,
         id: UInt64,
         time: CFTimeInterval,
+        availableAt: CFTimeInterval,
         commandBuffer: MTLCommandBuffer
     ) -> VisionFlowProvider.FlowFrame? {
         guard isSupported else { return nil }
         blockMotion?.prepare(texture: texture, id: id, commandBuffer: commandBuffer)
-        return visionFlowProvider.encodeFlowFrame(from: texture, id: id, time: time, commandBuffer: commandBuffer)
+        return visionFlowProvider.encodeFlowFrame(
+            from: texture, id: id, time: time, availableAt: availableAt, commandBuffer: commandBuffer
+        )
     }
 
     /// Starts flow for the pair once `commandBuffer`, which wrote both frames, has finished on the GPU.
@@ -161,6 +164,27 @@ final class MetalFXFrameGenerationEngine {
         commandBuffer.addCompletedHandler { _ in
             provider.submit(previous: previous, next: next)
         }
+    }
+
+    /// Uses flow the neural stages already computed for this pair. False when it cannot be
+    /// used, and the caller should ask for flow in the usual way.
+    func adoptFlow(
+        _ flow: NeuralSharedFlow,
+        previous: VisionFlowProvider.FlowFrame,
+        next: VisionFlowProvider.FlowFrame,
+        after commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        // The shaders pair the flow with the frames' own reduced copies, so the sizes
+        // must be the ones the app would have used.
+        guard CVPixelBufferGetWidth(flow.forward) == CVPixelBufferGetWidth(next.pixelBuffer),
+              CVPixelBufferGetHeight(flow.forward) == CVPixelBufferGetHeight(next.pixelBuffer),
+              CVPixelBufferGetWidth(previous.pixelBuffer) == CVPixelBufferGetWidth(next.pixelBuffer),
+              CVPixelBufferGetHeight(previous.pixelBuffer) == CVPixelBufferGetHeight(next.pixelBuffer),
+              visionFlowProvider.adopt(
+                  forward: flow.forward, backward: flow.backward, previousID: previous.id, nextID: next.id
+              ) else { return false }
+        blockMotion?.estimate(previousID: previous.id, nextID: next.id, commandBuffer: commandBuffer)
+        return true
     }
 
     /// Builds the frame at `t` between two buffered captures.

@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MetalDuck 1.4 plan: fixes, window picker, resolution scaler</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1c1d1f; --quiet: #5d6168; --rule: #e2e3e6;
+    --accent: #b4571a; --accent-soft: #fbefe5; --code-bg: #f2f3f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181a; --panel: #1f2023; --ink: #e9eaec; --quiet: #a3a7ae; --rule: #33353a;
+      --accent: #f0a165; --accent-soft: #33261c; --code-bg: #26282c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 48px 24px 96px; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 23px; margin: 56px 0 12px; padding-top: 20px; border-top: 1px solid var(--rule); }
+  h3 { font-size: 17px; margin: 28px 0 8px; }
+  p, li { max-width: 74ch; }
+  .meta { color: var(--quiet); font-size: 14px; margin: 0 0 28px; }
+  .part { color: var(--accent); font-size: 13px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
+  a { color: var(--accent); }
+  code { font: 13.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 24px; font-size: 14.5px; }
+  th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--rule); }
+  th { font-size: 12.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--quiet); font-weight: 600; }
+  td p { margin: 0 0 6px; }
+  td ul { margin: 0; padding-left: 18px; }
+  .id { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent); white-space: nowrap; }
+  .callout { background: var(--accent-soft); border-left: 3px solid var(--accent); padding: 12px 16px; border-radius: 0 8px 8px 0; margin: 16px 0 24px; }
+  .callout p { margin: 0; } .callout p + p { margin-top: 8px; }
+  .done { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 12px 18px; margin: 12px 0 0; }
+  .done strong { display: block; font-size: 12.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--quiet); }
+  .done ul { margin: 6px 0 0; padding-left: 20px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>MetalDuck 1.4 plan: fixes, window picker, resolution scaler</h1>
+<p class="meta">Written 28 November 2026 against commit <code>b8e91f0</code> (1.3.2). Finding numbers refer to <a href="metalduck-report.html#improve">the report</a>.</p>
+
+<p>The work is six phases, each one branch and one pull request that builds and runs on its own. Phases 1 and 2 fix what the two features depend on. Phase 3 is the window picker. Phases 4 and 5 are the resolution scaler. Phase 6 is the release.</p>
+
+<table>
+  <tr><th style="width:8%">Phase</th><th style="width:34%">What</th><th>Covers</th><th style="width:12%">Size</th></tr>
+  <tr><td class="id">1</td><td>Test target and CI</td><td>Finding 10</td><td>Small</td></tr>
+  <tr><td class="id">2</td><td>Settings that reach the stream and get saved; dead code out</td><td>Findings 1, 2, 5, 8</td><td>Medium</td></tr>
+  <tr><td class="id">3</td><td>Native window and app picker</td><td>Feature 2, finding 3</td><td>Medium</td></tr>
+  <tr><td class="id">4</td><td>Resolution scaler: input size and renderer output size</td><td>Feature 1 (first half), findings 4, 6, part of 11</td><td>Large</td></tr>
+  <tr><td class="id">5</td><td>Overlay at a different size from the source</td><td>Feature 1 (second half), finding 7</td><td>Medium</td></tr>
+  <tr><td class="id">6</td><td>Signing, docs, release 1.4.0</td><td>Finding 9</td><td>Small</td></tr>
+</table>
+
+<h3>On hold</h3>
+<ul>
+  <li>Audio delay to match the picture (finding 12).</li>
+  <li>Per-app profiles, HDR, flow size by device, precompiled shaders (finding 13).</li>
+  <li>Cursor remapping for an overlay larger than the source. Phase 5 ships with a note in the UI instead.</li>
+  <li>Splitting <code>GlassUI.swift</code>. Only the part of finding 11 that the scaler needs is in scope (phase 4).</li>
+</ul>
+
+<h3>Assumptions I made where the report left questions open</h3>
+<div class="callout">
+  <p><strong>Minimum system moves from macOS 15.0 to 15.2.</strong> The picker returns a filter, and reading which window it holds needs 15.2. Staying on 15.0 adds a rectangle-matching fallback to phase 3. Tell me if 15.0 must stay.</p>
+  <p><strong>Developer ID signing is prepared but not required.</strong> Phase 6 makes the script ready for it. Notarizing needs your Apple Developer account, so that step is yours.</p>
+  <p><strong>Old capture list stays for one release</strong> as a fallback beside the picker.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Phase 1</span><br>Test target and CI</h2>
+<p>First, because every later phase adds pure logic worth testing, and the package split is easier before the code moves.</p>
+<table>
+  <tr><th style="width:7%">Task</th><th>Change</th><th style="width:32%">Files</th></tr>
+  <tr><td class="id">1.1</td><td>Split the package into a library target <code>MetalDuckKit</code> (everything except the entry point) and a thin executable <code>MetalDuck</code>. Move the two resource rules to the library.</td><td><code>Package.swift</code>, <code>App/MetalDuckApp.swift</code></td></tr>
+  <tr><td class="id">1.2</td><td>Check resource loading after the split: <code>Bundle.safeModule</code> and the shader lookup must still find <code>Present.metal</code> and the assets, both from <code>swift build</code> and from the release app bundle.</td><td><code>Core/SafeBundle.swift</code>, <code>scripts/create_release.sh</code></td></tr>
+  <tr><td class="id">1.3</td><td>Add <code>Tests/MetalDuckKitTests</code> with first tests for code that exists today: <code>CadenceTracker</code>, profile decoding with and without <code>artifactGuard</code>, <code>ArtifactGuard.calmRange</code>.</td><td>new <code>Tests/</code></td></tr>
+  <tr><td class="id">1.4</td><td>Add a GitHub Actions workflow on a macOS 15 runner: <code>swift build</code> and <code>swift test</code> on every push and pull request.</td><td>new <code>.github/workflows/ci.yml</code></td></tr>
+</table>
+<div class="done"><strong>Done when</strong><ul>
+  <li><code>swift build</code> and <code>swift test</code> pass locally and in CI.</li>
+  <li>The app launches from <code>.build/debug/MetalDuck</code> and from a DMG built by the release script, and frame generation runs in both.</li>
+</ul></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Phase 2</span><br>Settings that reach the stream and get saved</h2>
+<table>
+  <tr><th style="width:7%">Task</th><th>Change</th><th style="width:32%">Files</th></tr>
+  <tr><td class="id">2.1</td><td><strong>One capture configuration (finding 1).</strong> Remove the hardcoded copy in <code>AppDelegate</code>. The view controller owns the only one. <code>applyProfile</code> pushes it to the renderer, and <code>beginScaling</code> pushes it again before <code>start</code>. Drop <code>preferredPixelSize: 1920×1080</code>; capture is native until phase 4 adds a real input size.</td><td><code>App/AppDelegate.swift</code>, <code>App/MainViewController.swift</code>, <code>Capture/FrameCaptureFactory.swift</code></td></tr>
+  <tr><td class="id">2.2</td><td><strong>Save changes (finding 2).</strong> <code>updateRenderSettings</code> and <code>updateCaptureConfiguration</code> call <code>ProfileManager.updateActiveProfile</code>. Custom profiles save at once. Built-in profiles keep the edits for the session and show an "edited" mark; the <code>+</code> button builds the new profile from what is on screen (<code>settingsStore.snapshot()</code> and the live capture configuration).</td><td><code>App/MainViewController.swift</code>, <code>Core/ProfileManager.swift</code>, <code>App/ControlPanelView.swift</code></td></tr>
+  <tr><td class="id">2.3</td><td><strong>Remove "MetalFX Temporal" (finding 5).</strong> Drop the case from the dropdown. Keep decoding the old raw value and map it to Spatial. Change the Games profile to Spatial.</td><td><code>Core/RenderSettings.swift</code>, <code>Core/ProfileManager.swift</code>, <code>Rendering/RendererCoordinator.swift</code></td></tr>
+  <tr><td class="id">2.4</td><td><strong>Real source rate (finding 8).</strong> Count frames in the capture service before repeats are skipped and the rate cap is applied, and report that as <code>sourceFPS</code>. The HUD's "source is throttling" hint then works.</td><td><code>Capture/ScreenCaptureKitCaptureService.swift</code>, <code>Capture/FrameCaptureService</code> protocol, <code>Rendering/RendererCoordinator.swift</code></td></tr>
+  <tr><td class="id">2.5</td><td><strong>Remove dead paths (finding 8).</strong>
+    <ul>
+      <li>The Accessibility prompt at launch.</li>
+      <li><code>CaptureStaleError</code> and the auto-recovery branch that can never run. The once-a-second follow check already handles closed windows.</li>
+      <li>The Core Graphics catalogue fallback and all <code>#available</code> branches below macOS 15, including the <code>fatalError</code>.</li>
+      <li>The embedded fallback shader. If <code>Present.metal</code> is missing, fail at launch with a clear message.</li>
+    </ul></td><td><code>App/AppDelegate.swift</code>, <code>App/MainViewController.swift</code>, <code>Capture/*.swift</code>, <code>Rendering/RendererCoordinator.swift</code></td></tr>
+  <tr><td class="id">2.6</td><td>Tests: a saved profile with <code>"MetalFX Temporal"</code> loads as Spatial; editing a custom profile and reloading keeps the edit.</td><td><code>Tests/</code></td></tr>
+</table>
+<div class="done"><strong>Done when</strong><ul>
+  <li>Selecting Games and pressing Start, without touching any control, logs a 60 fps capture in the Monitor. Selecting Anime logs 30.</li>
+  <li>The capture resolution in the stats row is the same before and after moving the queue depth slider.</li>
+  <li>A changed sharpness on a custom profile survives a relaunch.</li>
+  <li>A fresh launch asks for Screen Recording only, not Accessibility.</li>
+</ul></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Phase 3</span><br>Native window and app picker</h2>
+<table>
+  <tr><th style="width:7%">Task</th><th>Change</th><th style="width:32%">Files</th></tr>
+  <tr><td class="id">3.1</td><td>Raise the platform to macOS 15.2 in the package and the release script's <code>LSMinimumSystemVersion</code>.</td><td><code>Package.swift</code>, <code>scripts/create_release.sh</code>, <code>README.md</code></td></tr>
+  <tr><td class="id">3.2</td><td><strong>Picker wrapper.</strong> A class that owns <code>SCContentSharingPicker.shared</code>, allows single window, single application and single display, excludes MetalDuck by bundle identifier and by its own window IDs, and reports pick, cancel and error on the main thread.</td><td>new <code>Capture/ContentPicker.swift</code></td></tr>
+  <tr><td class="id">3.3</td><td><strong>Picked content.</strong> Add <code>PickedContent</code> (filter, title, window ID, process ID, bundle identifier, display ID) and <code>CaptureTarget.picked</code>. Fill it from the filter's <code>includedWindows</code>, <code>includedApplications</code> and <code>includedDisplays</code>. An app choice resolves to that app's largest on-screen window, reusing the rule in <code>resolveSelection</code>.</td><td><code>Capture/CaptureTarget.swift</code>, <code>Capture/ScreenCaptureKitCaptureService.swift</code></td></tr>
+  <tr><td class="id">3.4</td><td><strong>Start from a filter.</strong> In <code>start()</code>, a picked target supplies the filter and the tracked identifiers. Take the capture aspect from the filter's content rectangle instead of the window frame. For a picked display, rebuild the filter with MetalDuck's own windows excluded, as the current display path does.</td><td><code>Capture/ScreenCaptureKitCaptureService.swift</code></td></tr>
+  <tr><td class="id">3.5</td><td><strong>Change source while running.</strong> A service method that applies a new filter with <code>updateContentFilter</code> and updates the tracked identifiers, with no stop and start.</td><td><code>Capture/ScreenCaptureKitCaptureService.swift</code>, <code>Rendering/RendererCoordinator.swift</code></td></tr>
+  <tr><td class="id">3.6</td><td><strong>Source row.</strong> Replace the Mode control, dropdown and refresh button with the chosen app's icon and title and a <strong>Choose…</strong> button. Keep the old list under an "Other sources" disclosure. Add "Choose Source…" to the menu-bar item.</td><td><code>App/ControlPanelView.swift</code>, <code>App/MenuBarController.swift</code></td></tr>
+  <tr><td class="id">3.7</td><td><strong>Start flow.</strong> <code>selectedCaptureTarget()</code> returns the picked content. Start with nothing chosen opens the picker, then starts. <code>outputDisplayID(for:)</code> handles the picked case.</td><td><code>App/MainViewController.swift</code></td></tr>
+  <tr><td class="id">3.8</td><td><strong>Fix the old list (finding 3).</strong> Select by window ID, re-find it after a refresh, and remove the browser auto-select. Keep <code>METALDUCK_AUTOSTART</code> working through this list.</td><td><code>App/MainViewController.swift</code></td></tr>
+  <tr><td class="id">3.9</td><td><strong>Remember the source.</strong> Save bundle identifier and window title. On launch, show a matching window as the current source if one exists, otherwise "Choose a source".</td><td><code>App/MainViewController.swift</code></td></tr>
+  <tr><td class="id">3.10</td><td><strong>Permission check.</strong> On a Mac user account where MetalDuck was never approved, test whether a picked source captures without the Screen Recording grant. If it does, skip the <code>CGPreflightScreenCaptureAccess</code> gate for picked content. If not, leave the gate as is.</td><td><code>App/MainViewController.swift</code></td></tr>
+</table>
+<div class="done"><strong>Done when</strong><ul>
+  <li>Choose… opens the system picker; picking a window, an app or a display starts a correct overlay for each.</li>
+  <li>MetalDuck's own windows are not offered, and a picked display never shows the overlay inside itself.</li>
+  <li>Entering and leaving full screen in Safari and Firefox after picking keeps the overlay on the video.</li>
+  <li>Picking a new window while running switches the overlay without a black flash.</li>
+  <li>Cancelling the picker leaves the previous source and state unchanged.</li>
+  <li>Refresh in the old list keeps the selected window.</li>
+</ul></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Phase 4</span><br>Resolution scaler: input size and renderer output size</h2>
+<p>After this phase the two resolutions can be typed in and take effect, with the overlay still glued to the source. That already covers the "cheaper processing" use: a low input scaled up to the window.</p>
+<table>
+  <tr><th style="width:7%">Task</th><th>Change</th><th style="width:32%">Files</th></tr>
+  <tr><td class="id">4.1</td><td><strong>Model.</strong> Add <code>PixelSize</code>, <code>AspectMode</code> (fit, fill, stretch), <code>CaptureConfiguration.inputResolution</code>, <code>RenderSettings.outputResolution</code> and <code>aspectMode</code>. All optional or defaulted so saved profiles load. Remove <code>preferredPixelSize</code>. Keep decoding <code>outputScale</code> and <code>matchOutputResolution</code> and ignore them.</td><td><code>Core/RenderSettings.swift</code>, <code>Capture/CaptureTarget.swift</code></td></tr>
+  <tr><td class="id">4.2</td><td><strong>Size maths as pure functions (part of finding 11).</strong> A new file with no Metal or AppKit in it:
+    <ul>
+      <li>stream size from source size, requested input and aspect mode: even numbers, at most native, at least 128×72;</li>
+      <li>render target size from input size, requested output and drawable size: never above the drawable, identity when within 1% of the input (finding 4);</li>
+      <li>the present pass's scale and UV rectangle for fit, fill and stretch.</li>
+    </ul></td><td>new <code>Rendering/ScalePlan.swift</code>, <code>Tests/</code></td></tr>
+  <tr><td class="id">4.3</td><td><strong>Input in the capture service.</strong> <code>resolveCaptureSize</code> and <code>resizeStreamIfNeeded</code> call the function from 4.2. A changed input size is applied with <code>stream.updateConfiguration</code>, not a restart.</td><td><code>Capture/ScreenCaptureKitCaptureService.swift</code></td></tr>
+  <tr><td class="id">4.4</td><td><strong>Output in the renderer.</strong> Replace <code>effectiveScale</code> (one factor) with the target size from 4.2. <code>upscaleIfNeeded</code> takes a width and height. Use MetalFX only when the target is at least the input on both axes; otherwise the linear resample. <code>presentationScale</code> uses the aspect mode.</td><td><code>Rendering/RendererCoordinator.swift</code>, <code>Rendering/Shaders/Present.metal</code></td></tr>
+  <tr><td class="id">4.5</td><td><strong>Controls.</strong> In the Scaling group, replace "Fit to output" and "Scale factor" with: a Resolution switch (Automatic, Manual); Input and Output rows with width and height fields and a preset menu; Aspect. Fields commit on Return or loss of focus. Show the sizes actually in use next to the fields.</td><td><code>App/ControlPanelView.swift</code>, <code>App/MainViewController.swift</code>, <code>App/GlassUI.swift</code></td></tr>
+  <tr><td class="id">4.6</td><td><strong>Dynamic resolution (finding 6).</strong> Drive it from measured GPU time per frame. Make it lower and raise the <em>input</em> size between the user's minimum and maximum, in steps of about 10% and at most once a second, since each step reconfigures the stream. Disabled while Resolution is Manual.</td><td><code>Rendering/RendererCoordinator.swift</code>, <code>Capture/ScreenCaptureKitCaptureService.swift</code></td></tr>
+  <tr><td class="id">4.7</td><td><strong>Stats and log.</strong> The stats row and HUD show input, output and the scale on each axis. The Monitor logs each change of either size.</td><td><code>Rendering/RendererCoordinator.swift</code>, <code>App/OutputViewController.swift</code>, <code>Core/PipelineLog.swift</code></td></tr>
+  <tr><td class="id">4.8</td><td><strong>Built-in profiles.</strong> Set them to Automatic. Decide per profile whether Automatic means native input or a capped one (for example Games at no more than 1440p input).</td><td><code>Core/ProfileManager.swift</code></td></tr>
+</table>
+<div class="done"><strong>Done when</strong><ul>
+  <li>Input 1280×720 and output 2560×1440 on a 16:9 window shows exactly those numbers in the stats row, with MetalFX logged as the scaler.</li>
+  <li>Automatic at native size logs "identity" for the upscale, with no scaler pass.</li>
+  <li>Typing a new input size while running changes the picture within a second, with no restart of the overlay.</li>
+  <li>A 4:3 output on a 16:9 source letterboxes with Fit, crops with Fill and distorts with Stretch.</li>
+  <li>The size functions have tests for odd sizes, sizes above native, sizes below the minimum, and each aspect mode.</li>
+  <li>Under GPU load, dynamic resolution lowers the input size and the Monitor shows it.</li>
+</ul></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Phase 5</span><br>Overlay at a different size from the source</h2>
+<p>This is what makes a typed output resolution larger than the window mean something: a small source shown large.</p>
+<table>
+  <tr><th style="width:7%">Task</th><th>Change</th><th style="width:32%">Files</th></tr>
+  <tr><td class="id">5.1</td><td><strong>Placement setting.</strong> <code>OutputPlacement</code>: over source (default), centred, fill display. A control in the Scaling group, shown in Manual.</td><td><code>Core/RenderSettings.swift</code>, <code>App/ControlPanelView.swift</code></td></tr>
+  <tr><td class="id">5.2</td><td><strong>Overlay rectangle as a pure function.</strong> From source rectangle, screen frame, backing scale, output size and placement, return the overlay rectangle and whether it counts as full screen. Tested.</td><td><code>Rendering/ScalePlan.swift</code>, <code>Tests/</code></td></tr>
+  <tr><td class="id">5.3</td><td><strong>Apply it.</strong> <code>updateFrame(to:)</code> uses the function. Fill display takes the existing full-screen path. The "leave one point of the source uncovered" rule applies only when the overlay is over the source.</td><td><code>App/ScalingOverlayController.swift</code>, <code>App/MainViewController.swift</code></td></tr>
+  <tr><td class="id">5.4</td><td><strong>Edge crop (finding 7).</strong> When the overlay is clamped to the visible screen in over-source placement, pass the matching part of the source to the present pass as a UV rectangle, using the function from 4.2.</td><td><code>App/ScalingOverlayController.swift</code>, <code>Rendering/RendererCoordinator.swift</code>, <code>Rendering/Shaders/Present.metal</code></td></tr>
+  <tr><td class="id">5.5</td><td><strong>Mouse note.</strong> When placement is centred or fill display, show one line under the control: clicks still go to what is under the pointer, not to where the picture shows it.</td><td><code>App/ControlPanelView.swift</code>, <code>App/GuideViewController.swift</code></td></tr>
+  <tr><td class="id">5.6</td><td><strong>Covered sources.</strong> Test whether Safari, Firefox, Chrome, a native video player and one game keep drawing when the overlay hides them completely. Record the result in the troubleshooting doc.</td><td><code>docs/TROUBLESHOOTING.md</code></td></tr>
+</table>
+<div class="done"><strong>Done when</strong><ul>
+  <li>A 1280×720 window with output 2560×1440 and centred placement shows a centred picture of that size on a display large enough for it, and is clamped on a smaller one.</li>
+  <li>Fill display covers the screen under the Dock and menu bar, and Stop restores everything.</li>
+  <li>Dragging the source window half off screen in over-source placement keeps the picture lined up with the visible part.</li>
+  <li>With two displays of different scale, the overlay appears on the source's display at the right size.</li>
+</ul></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Phase 6</span><br>Signing, docs, release 1.4.0</h2>
+<table>
+  <tr><th style="width:7%">Task</th><th>Change</th><th style="width:32%">Files</th></tr>
+  <tr><td class="id">6.1</td><td><strong>Bundle identifier.</strong> Decide now between keeping <code>com.nycolazs.metaldduck</code> and a new one for your fork. Changing it resets permissions and saved profiles once, so it should happen at most one time, before Developer ID signing.</td><td><code>scripts/create_release.sh</code></td></tr>
+  <tr><td class="id">6.2</td><td><strong>Signing (finding 9).</strong> The script signs with hardened runtime when <code>CODESIGN_IDENTITY</code> is a Developer ID, then notarizes and staples when notary credentials are set. Ad hoc stays the default for local builds, with a printed warning.</td><td><code>scripts/create_release.sh</code>, <code>docs/RELEASE.md</code></td></tr>
+  <tr><td class="id">6.3</td><td><strong>Docs.</strong> README, Guide, USAGE, ARCHITECTURE and TROUBLESHOOTING: new source row, resolution controls, placement, macOS 15.2, removed options. Replace the control panel screenshot.</td><td><code>README.md</code>, <code>docs/*</code>, <code>App/GuideViewController.swift</code></td></tr>
+  <tr><td class="id">6.4</td><td>Changelog entry and version 1.4.0.</td><td><code>CHANGELOG.md</code>, <code>scripts/create_release.sh</code></td></tr>
+</table>
+<div class="done"><strong>Done when</strong><ul>
+  <li>A DMG built with a Developer ID opens on another Mac with no Gatekeeper warning.</li>
+  <li>Updating from one signed build to the next does not ask for Screen Recording again.</li>
+  <li>Every control in the window is described in the Guide, and nothing in the Guide describes a removed control.</li>
+</ul></div>
+
+<!-- ============================================================ -->
+<h2>What each phase needs from you</h2>
+<table>
+  <tr><th style="width:10%">Before</th><th>Decision or access</th></tr>
+  <tr><td class="id">Phase 3</td><td>Confirm macOS 15.2 as the minimum, or say that 15.0 must stay.</td></tr>
+  <tr><td class="id">Phase 3</td><td>A second macOS user account, or a Mac that has never run MetalDuck, for the permission test in 3.10.</td></tr>
+  <tr><td class="id">Phase 4</td><td>What Automatic should mean for each built-in profile (4.8).</td></tr>
+  <tr><td class="id">Phase 5</td><td>A game you actually play, for the covered-source and placement tests.</td></tr>
+  <tr><td class="id">Phase 6</td><td>The bundle identifier, and a Developer ID certificate plus notary credentials if you want signed releases.</td></tr>
+</table>
+
+<h2>Risks</h2>
+<table>
+  <tr><th style="width:30%">Risk</th><th>Where</th><th>Handling</th></tr>
+  <tr><td>Resources stop loading after the package split</td><td class="id">1.2</td><td>Checked in the phase's own exit test, from both a debug build and a DMG.</td></tr>
+  <tr><td>A picked display captures the overlay itself</td><td class="id">3.4</td><td>Rebuild the display filter with MetalDuck's windows excluded; listed in the exit test.</td></tr>
+  <tr><td>The picker does not list a window that is full screen on another Space</td><td class="id">3.6</td><td>The old list stays as "Other sources" for this release.</td></tr>
+  <tr><td>Resizing the stream live causes a visible hitch</td><td class="id">4.3, 4.6</td><td>Dynamic resolution steps at most once a second. If the hitch is still visible, fall back to fixed steps chosen at start.</td></tr>
+  <tr><td>Source apps stop drawing when fully covered</td><td class="id">5.6</td><td>Measured per app. If common, keep a one-point strip of the source visible in every placement.</td></tr>
+  <tr><td>Clicks miss when the picture is larger than the source</td><td class="id">5.5</td><td>Stated in the UI. Cursor remapping stays on hold.</td></tr>
+</table>
+
+</main>
+</body>
+</html>

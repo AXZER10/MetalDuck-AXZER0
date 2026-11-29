@@ -40,6 +40,10 @@ The overlay follows the source and ignores mouse clicks, so you keep playing or 
 - **Guide.** The book icon in the sidebar explains each control and opens the GitHub repository.
 - **Monitor.** A page inside the main window with live capture, output, and generation numbers, charts, load, and the event log. Click Monitor in the sidebar, then click it again or press Esc to go back.
 
+## Neural options (experimental)
+
+Three more choices sit beside the existing ones, all off by default: **DLSS 5** neural rendering, **DLSS Frame Gen** as a frame generation engine, and **RTX VSR 2×** as an upscaler. They run NVIDIA's networks through [MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS), a third-party port, from model files you prepare from your own NVIDIA libraries and choose in Settings. MetalDuck ships no NVIDIA model and this is not an NVIDIA product. DLSS 5 is slow on a Mac and needs a small input. See [docs/NEURAL.md](docs/NEURAL.md).
+
 ## Using it
 
 1. Open MetalDuck and allow Screen Recording when macOS asks. Without it the capture stays empty.
@@ -118,8 +122,10 @@ Compared offline with a frame drawn at the true halfway point, a 40 pixel move s
 ## Build and run
 
 ```bash
+xcodebuild -downloadComponent MetalToolchain   # once: MLX's shaders need it
 swift build
 swift test
+METALDUCK_NEURAL=0 swift build                  # or: no neural options, no MLX, no toolchain
 .build/debug/MetalDuck
 ```
 

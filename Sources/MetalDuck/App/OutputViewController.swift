@@ -11,6 +11,12 @@ final class OutputViewController: NSViewController {
     private let captureFPSLabel = OutputViewController.valueLabel()
     private let outputFPSLabel = OutputViewController.valueLabel()
     private let resolutionLabel = OutputViewController.valueLabel()
+    // Neural stages: shown only while one is on.
+    private let neuralFrameCaption = OutputViewController.captionLabel("DLSS 5")
+    private let neuralFrameLabel = OutputViewController.valueLabel()
+    private let neuralLagLabel = OutputViewController.valueLabel()
+    private let neuralGenerationLabel = OutputViewController.valueLabel()
+    private var statsGrid: NSGridView?
     private let frameGenerationBadge = GlassLabel.make("FG OFF", font: GlassFont.sidebarHeader, color: .secondaryLabelColor)
     private let detailLabel = GlassLabel.make("Processing inactive", font: GlassFont.caption, color: .secondaryLabelColor)
 
@@ -53,8 +59,13 @@ final class OutputViewController: NSViewController {
             [Self.captionLabel("Capture"), captureFPSLabel],
             [Self.captionLabel("Generated"), generatedFPSLabel],
             [Self.captionLabel("Output"), outputFPSLabel],
-            [Self.captionLabel("Resolution"), resolutionLabel]
+            [Self.captionLabel("Resolution"), resolutionLabel],
+            [neuralFrameCaption, neuralFrameLabel],
+            [Self.captionLabel("Behind capture"), neuralLagLabel],
+            [Self.captionLabel("DLSS Frame Gen"), neuralGenerationLabel]
         ])
+        statsGrid = grid
+        for row in Self.neuralRows { grid.row(at: row).isHidden = true }
         grid.translatesAutoresizingMaskIntoConstraints = false
         grid.rowSpacing = 5
         grid.columnSpacing = 18
@@ -117,6 +128,8 @@ final class OutputViewController: NSViewController {
             setBadge("FG IDLE", color: .systemOrange)
         }
 
+        updateNeuralRows(stats.neural)
+
         let scale = String(format: "Scale %.2f×", stats.effectiveScale)
         if stats.isRunning, stats.captureFPS > 20.0, stats.sourceFPS < (stats.captureFPS * 0.7) {
             detailLabel.stringValue = "\(scale) · Source app is throttling. Keep it visible or use Display mode."
@@ -131,8 +144,43 @@ final class OutputViewController: NSViewController {
         }
     }
 
+    /// Grid rows of the neural stages: the redrawn frames, their lag, and frame generation.
+    private static let neuralRows = [5, 6, 7]
+
+    static func neuralFrameText(_ neural: NeuralStats) -> String {
+        neural.framesPerSecond > 0
+            ? String(format: "%.1f fps · %.0f ms", neural.framesPerSecond, neural.frameMilliseconds)
+            : "waiting"
+    }
+
+    static func neuralGenerationText(_ neural: NeuralStats) -> String {
+        neural.pairMilliseconds > 0
+            ? String(format: "%.1f fps · %.0f ms", neural.generatedShownPerSecond, neural.pairMilliseconds)
+            : "waiting"
+    }
+
+    private func updateNeuralRows(_ neural: NeuralStats?) {
+        guard let grid = statsGrid else { return }
+        let showsFrames = neural?.frameStage != nil
+        grid.row(at: 5).isHidden = !showsFrames
+        grid.row(at: 6).isHidden = !showsFrames
+        grid.row(at: 7).isHidden = neural?.generationOn != true
+        guard let neural else { return }
+        if let stage = neural.frameStage {
+            neuralFrameCaption.stringValue = stage
+            neuralFrameLabel.stringValue = Self.neuralFrameText(neural)
+            neuralLagLabel.stringValue = neural.framesPerSecond > 0
+                ? String(format: "%.0f ms", neural.frameLagMilliseconds)
+                : "—"
+        }
+        if neural.generationOn {
+            neuralGenerationLabel.stringValue = Self.neuralGenerationText(neural)
+        }
+    }
+
     func setProcessingState(isRunning: Bool) {
         guard !isRunning else { return }
+        updateNeuralRows(nil)
         for label in [sourceFPSLabel, captureFPSLabel, generatedFPSLabel, outputFPSLabel, resolutionLabel] {
             label.stringValue = "—"
         }
